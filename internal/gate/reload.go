@@ -80,6 +80,15 @@ func (g *Gate) apply(ctx context.Context, cfg *config.Config) error {
 		keys = slices.DeleteFunc(keys, func(k string) bool { return k == "Listen.Addr" })
 		g.logger.Info("listen.addr changed; the gate serves the address of the socket it was given, which a restart keeps", "served", g.served)
 	}
+	switch {
+	case (g.boot.Remote == nil) != (cfg.Remote == nil):
+		keys = append(keys, "Remote")
+	case cfg.Remote != nil && cfg.Remote.Listen.Addr != g.boot.Remote.Listen.Addr:
+		keys = append(keys, "Remote.Listen.Addr")
+	}
+	if g.authsrv != nil && cfg.Remote != nil {
+		g.authsrv.Reconfigure(cfg)
+	}
 	if len(keys) > 0 {
 		slices.Sort(keys)
 		g.logger.Warn("these settings changed but take effect only at the next restart", "keys", keys)

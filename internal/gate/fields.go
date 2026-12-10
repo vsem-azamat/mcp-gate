@@ -61,8 +61,9 @@ var configFields = map[string]fieldClass{
 	"Escrow.Socket":          bootField,
 	"Warnings":               derivedField,
 	"Aggregate":              routeField,
-	"Policies":               mirrorField, // each server's mirror takes the token policies on it
-	"Servers":                0,           // see serverFields
+	"Policies":               mirrorField,   // each server's mirror takes the token policies on it
+	"Servers":                0,             // see serverFields
+	"Remote":                 snapshotField, // its routes have keys of their own; see apply for what needs a restart
 }
 
 // serverFields classifies the fields of config.Server.

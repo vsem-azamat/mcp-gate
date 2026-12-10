@@ -91,7 +91,9 @@ type Config struct {
 	Aggregate *Aggregate `yaml:"aggregate,omitempty"`
 	// Policies narrows what a token may reach, by token name.
 	Policies map[string]*TokenPolicy `yaml:"policies,omitempty"`
-	Servers  map[string]*Server      `yaml:"servers"`
+	// Remote, when set, serves bundles of servers to OAuth clients on a listener of its own.
+	Remote  *Remote            `yaml:"remote,omitempty"`
+	Servers map[string]*Server `yaml:"servers"`
 }
 
 // TokenPolicy narrows what one token sees and may call, server by server, on top of each
@@ -745,6 +747,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = DefaultLogLevel
+	}
+	if c.Remote != nil {
+		c.Remote.applyDefaults()
 	}
 	if c.Escrow.TTL == nil {
 		v := Duration(DefaultEscrowTTL)
