@@ -69,6 +69,11 @@ type Options struct {
 	Notify func(state string)
 	// Level, if set, is the level of Logger's handler, which a reload sets from logLevel.
 	Level *slog.LevelVar
+	// CheckConfig and ReloadConfig, if set, serve the control socket's check and reload: they
+	// check a config file's bytes as mcp-gate check does, and reload the config file as SIGHUP
+	// does, with the gate's environment.
+	CheckConfig  func(data []byte) (warnings []string, err error)
+	ReloadConfig func(ctx context.Context) error
 }
 
 // Gate is a configured mcp-gate. What a reload can change is in an immutable snapshot that every
@@ -85,6 +90,7 @@ type Gate struct {
 	escrowAPI http.Handler
 	srv       *upstream.Server
 	sock      *upstream.Server // serves the escrow socket; nil without one
+	control   *upstream.Server // serves the control socket; nil without a state directory
 	// metrics counts for the life of the process; audit is the sink of every mirror and of the
 	// aggregate: the call lines and the metrics. metricsSrv serves /_metrics on metrics.addr,
 	// nil without one.
@@ -214,6 +220,7 @@ func New(opts Options) (*Gate, error) {
 		// a name that resolves to the loopback address (DNS rebinding): only loopback Hosts.
 		g.metricsSrv = upstream.NewServer(cfg.Metrics.Addr, upstream.Recover(g.logger, "_metrics", upstream.AllowLoopbackHosts(mux)), g.logger)
 	}
+	g.control = g.newControl()
 	g.srv = upstream.NewServer(cfg.Listen.Addr, http.HandlerFunc(g.serveHTTP), g.logger)
 	g.srv.RegisterOnShutdown(func() { g.drainOnce.Do(func() { close(g.drain) }) })
 	return g, nil
@@ -360,6 +367,11 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 		go func() { sockServed <- g.sock.Serve(sl) }()
 		g.logger.Info("escrow socket listening", "path", s.Path, "allowUIDs", socketUIDs(s))
 	}
+	var controlServed chan error
+	if cl := g.listenControl(ctx); cl != nil {
+		controlServed = make(chan error, 1)
+		go func() { controlServed <- g.control.Serve(cl) }()
+	}
 	if ml != nil {
 		metricsServed = make(chan error, 1)
 		go func() { metricsServed <- g.metricsSrv.Serve(ml) }()
@@ -418,7 +430,7 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 	// After the startup watcher, so that READY=1 never follows it.
 	g.notify(systemd.Stopping)
 	err = errors.Join(err, g.shutdown(context.WithoutCancel(ctx)))
-	for _, c := range []chan error{sockServed, metricsServed, remoteServed} {
+	for _, c := range []chan error{sockServed, controlServed, metricsServed, remoteServed} {
 		if c == nil {
 			continue
 		}
@@ -526,7 +538,7 @@ func (g *Gate) shutdown(parent context.Context) error {
 	// client of theirs does not take the grace from the calls in flight; closing the socket server
 	// also removes the socket file.
 	var sockDone sync.WaitGroup
-	for _, s := range []*upstream.Server{g.sock, g.metricsSrv} {
+	for _, s := range []*upstream.Server{g.sock, g.control, g.metricsSrv} {
 		if s == nil {
 			continue
 		}
