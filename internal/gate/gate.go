@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/vsem-azamat/mcp-gate/internal/audit"
+	"github.com/vsem-azamat/mcp-gate/internal/authserver"
 	"github.com/vsem-azamat/mcp-gate/internal/config"
 	"github.com/vsem-azamat/mcp-gate/internal/downstream"
 	"github.com/vsem-azamat/mcp-gate/internal/escrow"
@@ -90,8 +91,12 @@ type Gate struct {
 	metrics    *metrics.Registry
 	audit      audit.Sink
 	metricsSrv *upstream.Server
-	pins       *pinStore
-	toolPins   *toolpins.Store
+	// authsrv is the authorization server of the remote listener, which remoteSrv serves; both
+	// nil without remote at start.
+	authsrv   *authserver.Server
+	remoteSrv *upstream.Server
+	pins      *pinStore
+	toolPins  *toolpins.Store
 	// startedAt is when the gate was built; file scanning keeps in the escrow only files written
 	// since then, across reloads.
 	startedAt time.Time
@@ -190,11 +195,17 @@ func New(opts Options) (*Gate, error) {
 			g.logger.Warn("escrow.socket is set but the escrow is off: no socket is opened")
 		}
 	}
+	if g.authsrv, err = g.newAuthServer(cfg); err != nil {
+		return nil, fmt.Errorf("remote: %w", err)
+	}
 	sn, err := g.build(cfg, nil)
 	if err != nil {
 		return nil, err
 	}
 	g.snap.Store(sn)
+	if g.authsrv != nil {
+		g.remoteSrv = upstream.NewServer(cfg.Remote.Listen.Addr, http.HandlerFunc(g.serveRemote), g.logger)
+	}
 	g.prunePins(cfg)
 	if cfg.Metrics.Addr != "" {
 		mux := http.NewServeMux()
@@ -319,6 +330,18 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 			return fmt.Errorf("metrics.addr: %w", err)
 		}
 	}
+	var rl net.Listener
+	if g.remoteSrv != nil {
+		var lc net.ListenConfig
+		var err error
+		if rl, err = lc.Listen(ctx, "tcp", g.boot.Remote.Listen.Addr); err != nil {
+			_ = ln.Close()
+			if ml != nil {
+				_ = ml.Close()
+			}
+			return fmt.Errorf("remote.listen.addr: %w", err)
+		}
+	}
 	var sockServed chan error
 	if g.sock != nil {
 		s := g.boot.Escrow.Socket
@@ -327,6 +350,9 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 			_ = ln.Close()
 			if ml != nil {
 				_ = ml.Close()
+			}
+			if rl != nil {
+				_ = rl.Close()
 			}
 			return err
 		}
@@ -338,6 +364,12 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 		metricsServed = make(chan error, 1)
 		go func() { metricsServed <- g.metricsSrv.Serve(ml) }()
 		g.logger.Info("metrics listening", "addr", ml.Addr().String())
+	}
+	var remoteServed chan error
+	if rl != nil {
+		remoteServed = make(chan error, 1)
+		go func() { remoteServed <- g.remoteSrv.Serve(rl) }()
+		g.logger.Info("remote listening", "addr", rl.Addr().String(), "url", g.boot.Remote.URL, "bundles", g.boot.RemoteBundles())
 	}
 	g.mu.Lock()
 	g.served = ln.Addr().String()
@@ -386,7 +418,7 @@ func (g *Gate) Run(ctx context.Context, ln net.Listener) error {
 	// After the startup watcher, so that READY=1 never follows it.
 	g.notify(systemd.Stopping)
 	err = errors.Join(err, g.shutdown(context.WithoutCancel(ctx)))
-	for _, c := range []chan error{sockServed, metricsServed} {
+	for _, c := range []chan error{sockServed, metricsServed, remoteServed} {
 		if c == nil {
 			continue
 		}
@@ -506,6 +538,18 @@ func (g *Gate) shutdown(parent context.Context) error {
 	}
 	defer sockDone.Wait()
 	g.drainOnce.Do(func() { close(g.drain) })
+	// The remote listener serves MCP calls too: it drains alongside the listener, and the
+	// servers stop only after both.
+	var remoteDone sync.WaitGroup
+	if g.remoteSrv != nil {
+		remoteDone.Go(func() {
+			g.remoteSrv.Drain(ctx, drainLinger)
+			if err := g.remoteSrv.Shutdown(ctx); err != nil {
+				g.logger.Warn("remote calls still running at shutdown are cut off", "error", err.Error())
+				_ = g.remoteSrv.Close()
+			}
+		})
+	}
 	g.srv.Drain(ctx, drainLinger)
 	if err := g.srv.Shutdown(ctx); err != nil {
 		g.logger.Warn("calls still running at shutdown are cut off", "error", err.Error())
@@ -513,6 +557,7 @@ func (g *Gate) shutdown(parent context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	remoteDone.Wait()
 	g.drainedOnce.Do(func() { close(g.drained) })
 	g.mu.Lock()
 	g.closing = true

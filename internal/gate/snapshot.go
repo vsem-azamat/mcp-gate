@@ -40,6 +40,11 @@ type snapshot struct {
 	routes  map[string]*route // by pattern
 	remote  upstream.RemoteFunc
 	mux     *http.ServeMux
+	// remoteMux serves the remote listener; nil without remote.
+	remoteMux http.Handler
+	// remoteIP is the client address of a request of the remote listener, under
+	// remote.listen.trustedProxies.
+	remoteIP upstream.RemoteFunc
 }
 
 // server is one enabled server in a snapshot.
@@ -253,6 +258,9 @@ func (g *Gate) build(cfg *config.Config, prev *snapshot) (sn *snapshot, err erro
 		}
 	}
 	sn.mux = mux
+	if err := g.buildRemote(sn, prev); err != nil {
+		return nil, fmt.Errorf("remote: %w", err)
+	}
 	return sn, nil
 }
 
@@ -388,10 +396,17 @@ func (g *Gate) serverRoute(sn *snapshot, s *server, prev *route, again http.Hand
 func (g *Gate) chain(sn *snapshot, rt *route, name string, logRequests bool, authorize func(http.Handler) http.Handler,
 	ready func(*http.Request) (ok, pending bool), getServer func(*http.Request) *mcp.Server,
 ) http.Handler {
+	return g.chainOn(sn.cfg.Listen.AllowedHosts, sn.cfg.Listen.BehindProxy, sn.remote, rt, name, logRequests, authorize, ready, getServer)
+}
+
+// chainOn is chain for a listener with these Host names, proxy setting and client address.
+func (g *Gate) chainOn(hosts []string, behindProxy bool, remote upstream.RemoteFunc, rt *route, name string, logRequests bool,
+	authorize func(http.Handler) http.Handler, ready func(*http.Request) (ok, pending bool), getServer func(*http.Request) *mcp.Server,
+) http.Handler {
 	opts := mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		PropagateRequestCancellation: true,
-		DisableLocalhostProtection:   sn.cfg.Listen.BehindProxy,
+		DisableLocalhostProtection:   behindProxy,
 		MaxRequestBodyBytes:          upstream.MaxBodyBytes,
 		Logger:                       upstream.SDKLogger(g.logger.With("server", name)),
 	}
@@ -435,9 +450,9 @@ func (g *Gate) chain(sn *snapshot, rt *route, name string, logRequests bool, aut
 	if authorize != nil {
 		h = authorize(h)
 	}
-	h = upstream.AllowHosts(sn.cfg.Listen.AllowedHosts, h)
+	h = upstream.AllowHosts(hosts, h)
 	if logRequests {
-		h = upstream.LogRequests(g.logger, name, sn.remote, h)
+		h = upstream.LogRequests(g.logger, name, remote, h)
 	}
 	return upstream.Recover(g.logger, name, h)
 }

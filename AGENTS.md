@@ -60,6 +60,7 @@ This repository is public. Before every commit and PR, check that nothing privat
 | --- | --- |
 | `cmd/mcp-gate/` | The `mcp-gate` binary: subcommands, flags, environment |
 | `internal/audit/` | The audit record of a request, its kinds and outcomes, the sink interface and the `call` line writer |
+| `internal/authserver/` | OAuth authorization server of the remote listener: metadata, client registration and metadata documents, sign-in through an OpenID Connect provider, codes, tokens, refresh, the state file |
 | `internal/compare/` | Catalog reading, normalisation, diff and snapshots for `mcp-gate compare` |
 | `internal/config/` | Config file: strict YAML, `${VAR}` expansion, defaults, validation |
 | `internal/config/importer/` | Conversion of an mcp-proxy `config.json` for `mcp-gate import` |

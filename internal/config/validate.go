@@ -130,6 +130,7 @@ func (c *Config) validate(errs *[]error, skip map[string]bool, home string) {
 	}
 	c.validateAggregate(add)
 	c.validatePolicies(add)
+	c.validateRemote(add)
 }
 
 // validatePolicies checks that every policy names a token some server accepts and only servers
@@ -144,9 +145,9 @@ func (c *Config) validatePolicies(add func(path, format string, args ...any)) {
 	for _, token := range tokens {
 		path := "policies." + token
 		p := c.Policies[token]
-		if !c.knownToken(token) {
+		if !c.knownToken(token) && !c.remoteUser(token) {
 			// Names are keys the operator wrote, not values, so they can be shown.
-			add(path, "is not a token in auth.tokens or in a server's auth.tokens")
+			add(path, "is not a token in auth.tokens or in a server's auth.tokens, or a user in remote.users")
 		}
 		if p == nil || len(p.Servers) == 0 {
 			add(path+".servers", "must name at least one server")
@@ -227,8 +228,8 @@ func (f *PolicyFilter) validate(path, noun, prefix string, add func(path, format
 }
 
 // warn records a problem that does not stop the config from loading.
-func (c *Config) warn(path, format string, args ...any) {
-	c.Warnings = append(c.Warnings, fmt.Sprintf("%s: %s", path, fmt.Sprintf(format, args...)))
+func (c *Config) warn(path, msg string) {
+	c.Warnings = append(c.Warnings, path+": "+msg)
 }
 
 // knownToken reports whether name is a token in auth.tokens or in some server's auth.tokens.

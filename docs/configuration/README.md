@@ -153,6 +153,56 @@ Each server has exactly one of `stdio` and `http`. Every server that is not `pub
 
 The key under `policies` is a token name as each server knows it: a token from `auth.tokens` on the servers that inherit them, and a server's own `auth.tokens` entry on that server. Two servers with `inherit: false` may each have their own token of the same name, with different values; a policy under that name applies on each server to that server's token. Each server named must exist and accept the token; a public server takes no token, so it cannot be named. `mcp-gate check` reports a policy that breaks these rules, such as `policies.phone.servers.nope: is not a server in servers`, and warns about a policy on a disabled server, which has no effect until the server is enabled. It also warns about a server's `tools: {allow: []}`, which exposes every tool.
 
+## Remote access
+
+With `remote` set, the gate also serves bundles of servers on a listener of its own to OAuth clients such as hosted chat assistants (see [Remote access](../architecture/remote.md)). The gate is their authorization server; people sign in with an OpenID Connect provider, and only the users listed get a token.
+
+```yaml
+remote:
+  url: https://mcp.example.com              # public base URL behind a TLS proxy: issuer and bundle URLs
+  listen: {addr: 127.0.0.1:9091}            # the proxy's upstream; trustedProxies as in listen
+  login:
+    issuer: https://accounts.google.com     # any OpenID Connect provider
+    authoritativeDomains: [gmail.com]       # addresses the provider owns
+    clientID: "${LOGIN_CLIENT_ID}"
+    clientSecret: "${LOGIN_CLIENT_SECRET}"  # redirect URI to register there: <url>/oauth/callback
+  clients:
+    redirectURIs: [https://chat.example.com/oauth/callback]
+    metadataDocumentHosts: [chat.example.com]
+  tokens: {accessTTL: 1h, refreshTTL: 720h}
+  bundles:
+    home: {servers: [lights, bills]}        # served at https://mcp.example.com/home/mcp
+    messages: {servers: [mail]}
+  users:
+    owner: {email: owner@example.com, access: [home, messages]}
+    guest: {email: guest@example.com, subject: "1234567890", access: [lights]}
+policies:
+  guest:                                    # a user name works as a token name here
+    servers:
+      lights: {tools: {allow: [status]}}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `remote.url` | required | Public base URL, https without a path; the OAuth issuer, the base of `/<bundle>/mcp`, and the only Host the listener answers |
+| `remote.listen.addr` | required | `host:port` of the remote listener; not `listen.addr` or `metrics.addr` |
+| `remote.listen.trustedProxies` | `127.0.0.1/32 ::1/128` | Proxies whose `X-Forwarded-For` is believed for the per-address rate limits and their warnings |
+| `remote.login.issuer` | required | Issuer URL of the OpenID Connect provider, found by discovery |
+| `remote.login.clientID`, `clientSecret` | required, none | The client the provider registered for the gate; its redirect URI is `<remote.url>/oauth/callback` |
+| `remote.login.scopes` | `openid email` | Scopes asked of the provider; must include `openid` |
+| `remote.login.authoritativeDomains` | none | Email domains whose addresses are the provider's own accounts (`gmail.com` at Google). A user there without `subject` is bound to the account of its first sign-in; a user elsewhere needs `subject`, since a provider can vouch for an address a former owner still has |
+| `remote.clients.redirectURIs` | required | The only redirect URIs a client may use, compared exactly. List only clients that tie their callback to the browser session that started it: anyone can start a sign-in toward a listed URI and send the link to a user, and the consent page is then all that stands in the way |
+| `remote.clients.metadataDocumentHosts` | none | Hosts whose https URLs are read as client ID metadata documents; none turns them off |
+| `remote.clients.dynamicRegistration` | `true` | Serve `/oauth/register` |
+| `remote.tokens.accessTTL` | `1h` | Lifetime of an access token, at most `24h` |
+| `remote.tokens.refreshTTL` | `720h` | How long a sign-in lasts; refreshes rotate the refresh token but do not extend it, so the person signs in again after this |
+| `remote.bundles.<bundle>.servers` | required | Servers served together at `/<bundle>/mcp`, tools named `<server>__<name>`; a bundle cannot have a server's name, and its servers follow the aggregate endpoint's naming rules and are not public |
+| `remote.users.<user>.email` | required | The address the provider must report as verified; ASCII, compared without letter case |
+| `remote.users.<user>.subject` | recorded | The provider's ID of the account. Without it, a user in an authoritative domain is bound to the account of its first sign-in; any other user is refused, and the log names the `sub` to set here |
+| `remote.users.<user>.access` | required | Bundles and servers the user may reach; on a bundle the user reaches its servers that are also in this list |
+
+A user name may not be a token name, and `policies.<user>` narrows what the user sees as a token policy does. Changes to `remote` apply on reload, except turning it on and changing `remote.listen.addr`, which need a restart; a reload that removes `remote` answers 404 on every remote path at once, and the listener closes at the next restart; a user removed, given another address or `subject`, or no longer reaching a bundle loses its tokens at once, and so does everyone when `remote.url` or the issuer changes. Refresh grants, clients that signed someone in and recorded subjects survive a restart in `remote/state.json` under the state directory; access tokens, sign-ins in progress and registrations not yet used to sign in do not, so such a client registers again.
+
 ## Values
 
 - Durations are strings with a unit: `500ms`, `30s`, `2m`, `1h`. Sizes are strings with a binary unit: `512KiB`, `16MiB`. A bare number is rejected.
