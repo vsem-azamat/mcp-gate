@@ -20,6 +20,11 @@ func tokenError(w http.ResponseWriter, code string) {
 
 // token handles POST /oauth/token.
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
+	if !s.allow(r, limitToken) {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down"})
+		return
+	}
 	if !readForm(w, r) {
 		tokenError(w, "invalid_request")
 		return
@@ -116,11 +121,16 @@ func (s *Server) refreshGrant(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_client")
 		return
 	}
-	s.sweepLocked()
 	h := digest(f.Get("refresh_token"))
 	id := s.refresh[h]
 	g := s.st.Grants[id]
 	if f.Get("refresh_token") == "" || g == nil {
+		tokenError(w, "invalid_grant")
+		return
+	}
+	// Only a real refresh token pays for the sweep, which drops the grant if it lapsed.
+	s.sweepLocked()
+	if g = s.st.Grants[id]; g == nil {
 		tokenError(w, "invalid_grant")
 		return
 	}

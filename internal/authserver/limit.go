@@ -22,6 +22,7 @@ type limit struct {
 var (
 	limitRegister  = limit{"register", 6 * time.Minute, 10} // ten at once, then ten an hour
 	limitAuthorize = limit{"authorize", 2 * time.Second, 30}
+	limitToken     = limit{"token", 100 * time.Millisecond, 100} // generous: hosted clients share addresses
 )
 
 // maxLimited bounds the addresses each limit tracks; past it the least recently seen one is

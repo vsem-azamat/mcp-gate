@@ -207,8 +207,8 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		errorPage(w, "This sign-in was started in another browser. Start again from your application.")
 		return
 	}
-	if !s.stillAllowed(r.Context(), &req) {
-		errorPage(w, "The application or its redirect URI is no longer allowed.")
+	if ok, err := s.stillAllowed(r.Context(), &req); !ok {
+		errorPage(w, allowedMessage(err))
 		return
 	}
 	l, err := s.provider(r.Context())
@@ -279,8 +279,8 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Too many requests.", http.StatusTooManyRequests)
 		return
 	}
-	if !s.stillAllowed(r.Context(), &p.request) {
-		errorPage(w, "The application or its redirect URI is no longer allowed.")
+	if ok, err := s.stillAllowed(r.Context(), &p.request); !ok {
+		errorPage(w, allowedMessage(err))
 		return
 	}
 	if !s.useSignin(p.Nonce, p.Expires) {
@@ -317,14 +317,26 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 
 // stillAllowed checks a sealed request against the current config: a reload may have removed
 // its client's redirect URI, its client or its bundle since it was sealed.
-func (s *Server) stillAllowed(ctx context.Context, req *request) bool {
+// An error means the client could not be looked up just now, as opposed to no longer allowed.
+func (s *Server) stillAllowed(ctx context.Context, req *request) (bool, error) {
 	info, err := s.clientInfo(ctx, req.Client)
+	if errors.Is(err, errCIMDBusy) || ctx.Err() != nil {
+		return false, err
+	}
 	if err != nil || !slices.Contains(info.RedirectURIs, req.RedirectURI) || !s.allowedRedirect(req.RedirectURI) {
-		return false
+		return false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cfg.Remote.Bundles[req.Bundle] != nil
+	return s.cfg.Remote.Bundles[req.Bundle] != nil, nil
+}
+
+// allowedMessage is the error page text when stillAllowed refuses.
+func allowedMessage(err error) string {
+	if err != nil {
+		return "The application cannot be checked just now. Try again in a minute."
+	}
+	return "The application or its redirect URI is no longer allowed."
 }
 
 // useSignin marks a sign-in's provider answer as used; false when it was. The marks are kept
