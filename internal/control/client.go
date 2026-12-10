@@ -18,11 +18,15 @@ const maxResponseBytes = 64 << 20
 // requestTimeout bounds a request but a reload, which waits for the servers it restarts.
 const (
 	requestTimeout = 30 * time.Second
-	reloadTimeout  = 5 * time.Minute
+	reloadTimeout  = 15 * time.Minute
 )
 
 // ErrUnreachable is returned when nothing answers on the socket.
 var ErrUnreachable = errors.New("the gate is not reachable on its control socket")
+
+// ErrNoAnswer is returned when the gate took a request but its answer did not arrive, so its
+// outcome is not known.
+var ErrNoAnswer = errors.New("the gate did not answer")
 
 // Client talks to the control socket at a path.
 type Client struct {
@@ -86,16 +90,16 @@ func (c *Client) Check(ctx context.Context, data []byte) (warnings []string, err
 	return out.Warnings, nil
 }
 
-// Reload reloads the gate's config file and returns the reload's error.
-func (c *Client) Reload(ctx context.Context) error {
+// Reload reloads the gate's config file and returns its path and the reload's error.
+func (c *Client) Reload(ctx context.Context) (string, error) {
 	var out Result
 	if err := c.do(ctx, http.MethodPost, PathReload, nil, reloadTimeout, &out); err != nil {
-		return err
+		return "", err
 	}
 	if !out.OK {
-		return &RemoteError{Msg: out.Error}
+		return out.Config, &RemoteError{Msg: out.Error}
 	}
-	return nil
+	return out.Config, nil
 }
 
 // RemoteError is an error the gate answered with.
@@ -120,12 +124,12 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, timeo
 		if errors.As(err, &op) && op.Op == "dial" {
 			return ErrUnreachable
 		}
-		return fmt.Errorf("control socket: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoAnswer, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return fmt.Errorf("control socket: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoAnswer, err)
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:

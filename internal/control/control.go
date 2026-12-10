@@ -4,8 +4,11 @@
 // and reload. The behaviour is specified in openspec/specs/control-socket/spec.md.
 //
 // The socket takes no token. A request is served only when the kernel reports a peer of the
-// gate's user outside the gate's process tree, or root when the gate does not run as root, so
-// that the stdio servers, which run as the gate's user inside its tree, cannot use it.
+// gate's user outside the gate's process tree (on Linux; macOS does not check the tree), or root
+// when the gate does not run as root, so that the stdio servers, which run as the gate's user
+// inside its tree, cannot use it directly. It is not a boundary against the gate's user, which
+// can leave the tree, and serves nothing that user could not do through the config file, SIGHUP
+// and the state directory.
 package control
 
 import (
@@ -91,6 +94,8 @@ type Result struct {
 	OK       bool     `json:"ok"`
 	Error    string   `json:"error,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
+	// Config is the absolute path of the config file the gate reloads; set by PathReload.
+	Config string `json:"config,omitempty"`
 }
 
 // Backend is what the socket asks of the gate.
@@ -103,6 +108,8 @@ type Backend interface {
 	Check(data []byte) (warnings []string, err error)
 	// Reload reloads the config file as SIGHUP does.
 	Reload(ctx context.Context) error
+	// ConfigPath is the absolute path of the config file the gate serves.
+	ConfigPath() string
 }
 
 // Peer is the process at the other end of a connection, as the kernel reports it.
@@ -111,19 +118,39 @@ type Peer struct {
 	PID int
 	// Known is false when the system did not report credentials.
 	Known bool
+	// Authorized is decided when the peer connects, while its process ID is still its own.
+	Authorized bool
 }
 
 type peerKey struct{}
 
-// ConnContext records the peer of a connection in the context of its requests.
-func ConnContext(ctx context.Context, c net.Conn) context.Context {
-	p := Peer{}
-	if uc, ok := c.(*net.UnixConn); ok {
-		if uid, pid, err := localsock.PeerCred(uc); err == nil {
-			p = Peer{UID: uid, PID: pid, Known: true}
+// ConnContext returns an http.Server's ConnContext that records the peer of each connection in
+// the context of its requests, and whether it may use the socket, decided at once: a process ID
+// checked later could belong to another process by then.
+func ConnContext(opts Options) func(ctx context.Context, c net.Conn) context.Context {
+	self, outside := opts.identity()
+	return func(ctx context.Context, c net.Conn) context.Context {
+		p := Peer{}
+		if uc, ok := c.(*net.UnixConn); ok {
+			if uid, pid, err := localsock.PeerCred(uc); err == nil {
+				p = Peer{UID: uid, PID: pid, Known: true}
+				p.Authorized = Authorized(p, self, outside)
+			}
 		}
+		return context.WithValue(ctx, peerKey{}, p)
 	}
-	return context.WithValue(ctx, peerKey{}, p)
+}
+
+// identity returns the gate's user ID and the process-tree check.
+func (o Options) identity() (int, func(int) bool) {
+	self, outside := os.Geteuid(), o.Outside
+	if o.Self != nil {
+		self = *o.Self
+	}
+	if outside == nil {
+		outside = localsock.OutsideGateTree
+	}
+	return self, outside
 }
 
 // Options configure the handler.
@@ -149,20 +176,14 @@ func Authorized(p Peer, self int, outside func(int) bool) bool {
 	}
 }
 
-// Handler serves the requests of the socket to authorized peers.
+// Handler serves the requests of the socket to the peers ConnContext authorized.
 func Handler(b Backend, opts Options) http.Handler {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	self := os.Geteuid()
-	if opts.Self != nil {
-		self = *opts.Self
-	}
-	outside := opts.Outside
-	if outside == nil {
-		outside = localsock.OutsideGateTree
-	}
+	// A check builds a gate; one at a time bounds what a peer can make the gate spend.
+	checking := make(chan struct{}, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+PathTools, func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, ToolsResponse{Servers: b.Tools()})
@@ -196,6 +217,12 @@ func Handler(b Backend, opts Options) http.Handler {
 		if !ok {
 			return
 		}
+		select {
+		case checking <- struct{}{}:
+			defer func() { <-checking }()
+		case <-r.Context().Done():
+			return
+		}
 		warnings, err := b.Check(data)
 		if err != nil {
 			writeJSON(w, http.StatusOK, Result{Error: err.Error()})
@@ -206,14 +233,14 @@ func Handler(b Backend, opts Options) http.Handler {
 	mux.HandleFunc("POST "+PathReload, func(w http.ResponseWriter, r *http.Request) {
 		logger.Info("reload asked on the control socket")
 		if err := b.Reload(r.Context()); err != nil {
-			writeJSON(w, http.StatusOK, Result{Error: err.Error()})
+			writeJSON(w, http.StatusOK, Result{Error: err.Error(), Config: b.ConfigPath()})
 			return
 		}
-		writeJSON(w, http.StatusOK, Result{OK: true})
+		writeJSON(w, http.StatusOK, Result{OK: true, Config: b.ConfigPath()})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, _ := r.Context().Value(peerKey{}).(Peer)
-		if !Authorized(p, self, outside) {
+		if !p.Authorized {
 			logger.Warn("control socket request refused", "uid", p.UID, "known", p.Known)
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return

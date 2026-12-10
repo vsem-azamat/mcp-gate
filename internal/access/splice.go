@@ -54,6 +54,9 @@ func newFile(data []byte) (*file, error) {
 		return nil, errors.New("the config is not a block mapping")
 	}
 	text := string(data)
+	if crlf := strings.Count(text, "\r\n"); crlf > 0 && crlf != strings.Count(text, "\n") {
+		return nil, errors.New("the config mixes CRLF and LF line ends; make them one kind first")
+	}
 	f := &file{root: doc.Content[0], indent: 2, ends: map[*yaml.Node][2]int{}, crlf: strings.Contains(text, "\r\n"), finalNL: strings.HasSuffix(text, "\n")}
 	text = strings.TrimSuffix(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	f.lines = strings.Split(text, "\n")

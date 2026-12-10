@@ -21,11 +21,12 @@ func (g *Gate) newControl() *upstream.Server {
 	if g.opts.StateDir == "" {
 		return nil
 	}
-	h := control.Handler(controlBackend{g}, control.Options{Logger: g.logger.With("component", "control")})
+	opts := control.Options{Logger: g.logger.With("component", "control")}
+	h := control.Handler(controlBackend{g}, opts)
 	s := upstream.NewServer("", upstream.Recover(g.logger, "control", h), g.logger)
-	connContext := s.ConnContext
+	connContext, peer := s.ConnContext, control.ConnContext(opts)
 	s.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-		return control.ConnContext(connContext(ctx, c), c)
+		return peer(connContext(ctx, c), c)
 	}
 	return s
 }
@@ -94,10 +95,17 @@ func (b controlBackend) Check(data []byte) ([]string, error) {
 	return b.g.opts.CheckConfig(data)
 }
 
+func (b controlBackend) ConfigPath() string { return b.g.opts.ConfigPath }
+
 func (b controlBackend) Reload(ctx context.Context) error {
 	if b.g.opts.ReloadConfig == nil {
 		return errNoHook
 	}
-	// A client that goes away does not cut a reload short.
-	return b.g.opts.ReloadConfig(context.WithoutCancel(ctx))
+	// A client that goes away does not cut a reload short; the shutdown does, as it does a
+	// reload by SIGHUP.
+	rctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stop := context.AfterFunc(b.g.retireCtx, cancel) //nolint:contextcheck // the shutdown, not the client, ends a reload
+	defer stop()
+	return b.g.opts.ReloadConfig(rctx)
 }

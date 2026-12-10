@@ -3,6 +3,7 @@ package accesstui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +229,32 @@ func TestSaveReloadFailsRestores(t *testing.T) {
 	}
 	if !m.statusErr || m.mode != modeMessage || !strings.Contains(strings.Join(m.message, " "), "back in place") || !m.ed.Dirty() {
 		t.Errorf("status %q, dirty %v", m.status, m.ed.Dirty())
+	}
+}
+
+func TestSaveNoAnswerKeepsFile(t *testing.T) {
+	t.Parallel()
+	b := newBackend()
+	b.reload = fmt.Errorf("%w: EOF", control.ErrNoAnswer)
+	m := start(t, b)
+	press(m, "down", "tab", "space", "s", "y")
+	if len(b.saved) != 1 || len(b.restored) != 0 || m.mode != modeMessage || !strings.Contains(strings.Join(m.message, " "), "stays in place") {
+		t.Errorf("saved %d restored %d message %q", len(b.saved), len(b.restored), m.message)
+	}
+}
+
+func TestPresetsNeedTheToolList(t *testing.T) {
+	t.Parallel()
+	b := newBackend()
+	b.toolsErr = control.ErrUnreachable
+	m := start(t, b)
+	press(m, "tab", "down", "tab", "a")
+	if f := m.ed.Tools("guest", "lights"); f != nil || !m.statusErr || !strings.Contains(m.status, "not known") {
+		t.Errorf("a without the list: %+v, %q", f, m.status)
+	}
+	press(m, "r")
+	if m.ed.Dirty() {
+		t.Error("r without the list edited the policy")
 	}
 }
 

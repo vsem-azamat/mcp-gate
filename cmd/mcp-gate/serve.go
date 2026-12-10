@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,6 +124,7 @@ func runServe(ctx context.Context, args []string, env lookupEnv, stderr io.Write
 		EscrowKey: key, Notify: notify, Level: levelVar,
 		CheckConfig:  func(data []byte) ([]string, error) { return checkConfigData(data, env) },
 		ReloadConfig: func(ctx context.Context) error { return reload(ctx, g, fs.Arg(0), env, logger) },
+		ConfigPath:   absPath(fs.Arg(0)),
 	})
 	if err != nil {
 		logger.Error("cannot start", "error", err.Error())
@@ -155,6 +157,14 @@ func runServe(ctx context.Context, args []string, env lookupEnv, stderr io.Write
 	}
 	logger.Info("stopped")
 	return exitOK
+}
+
+// absPath returns path made absolute, or path when that fails.
+func absPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
 }
 
 // reload loads the config file again and applies it. A config that does not load, or that the

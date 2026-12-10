@@ -46,6 +46,9 @@ type User struct {
 	// Other are the servers of the user's policy that have prompts or resources filters, which
 	// the UI leaves as they are.
 	Other map[string]bool
+	// Locked is set when the user's access or tool policies name a ${VAR}: what it expands to
+	// is not known here, so the user's access and policies are edited by hand only.
+	Locked bool
 }
 
 // ToolFilter is a tool policy: None, or an Allow or Deny list.
@@ -103,7 +106,7 @@ func (f *ToolFilter) String() string {
 func (s *State) Clone() *State {
 	out := &State{Bundles: s.Bundles, Disabled: s.Disabled, Servers: s.Servers, Tokens: s.Tokens, Users: map[string]*User{}}
 	for name, u := range s.Users {
-		c := &User{Email: u.Email, Access: slices.Clone(u.Access), Tools: map[string]*ToolFilter{}, Other: maps.Clone(u.Other)}
+		c := &User{Email: u.Email, Access: slices.Clone(u.Access), Tools: map[string]*ToolFilter{}, Other: maps.Clone(u.Other), Locked: u.Locked}
 		for srv, f := range u.Tools {
 			c.Tools[srv] = f.clone()
 		}
@@ -183,6 +186,11 @@ type serverView struct {
 // ErrNoRemote is returned for a config without remote.
 var ErrNoRemote = errors.New("the config has no remote block: there are no remote users to manage")
 
+// hasVar reports whether a config string names a ${VAR}, which the gate expands.
+func hasVar(s string) bool { return strings.Contains(strings.ReplaceAll(s, "$$", ""), "${") }
+
+func anyVar(list []string) bool { return slices.ContainsFunc(list, hasVar) }
+
 // unescape reads a config string as the gate does for one without variables: $$ is $.
 func unescape(s string) string { return strings.ReplaceAll(s, "$$", "$") }
 
@@ -223,6 +231,7 @@ func ReadState(data []byte) (*State, error) {
 		user := &User{Tools: map[string]*ToolFilter{}, Other: map[string]bool{}}
 		if u != nil {
 			user.Email, user.Access = unescape(u.Email), slices.Clone(u.Access)
+			user.Locked = anyVar(u.Access)
 		}
 		if p := v.Policies[name]; p != nil {
 			for srv, sp := range p.Servers {
@@ -230,6 +239,7 @@ func ReadState(data []byte) (*State, error) {
 					continue
 				}
 				if f := sp.Tools; f != nil {
+					user.Locked = user.Locked || anyVar(f.Allow) || anyVar(f.Deny)
 					tf := &ToolFilter{None: f.None}
 					if f.Allow != nil {
 						tf.Allow = unescapeAll(f.Allow)
@@ -281,6 +291,9 @@ func Changes(orig, cur *State) []Change {
 		case o == nil:
 			out = append(out, Change{name, "add the user with the address " + c.Email})
 			o = &User{}
+		}
+		if o.Email != "" && o.Email != c.Email {
+			out = append(out, Change{name, "address " + o.Email + " -> " + c.Email})
 		}
 		if !slices.Equal(o.Access, c.Access) {
 			out = append(out, Change{name, fmt.Sprintf("access [%s] -> [%s]", strings.Join(o.Access, ", "), strings.Join(c.Access, ", "))})

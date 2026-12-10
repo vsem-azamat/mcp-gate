@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -50,7 +51,31 @@ func Render(data []byte, orig, cur *State) ([]byte, error) {
 	if err := sameUsers(back, cur); err != nil {
 		return nil, fmt.Errorf("the edited file does not read back as edited: %w", err)
 	}
+	if err := sameElsewhere(data, out); err != nil {
+		return nil, fmt.Errorf("the edited file does not read back as edited: %w", err)
+	}
 	return out, nil
+}
+
+// sameElsewhere checks that two config files hold the same outside the users and policies.
+func sameElsewhere(a, b []byte) error {
+	var va, vb map[string]any
+	if err := yaml.Unmarshal(a, &va); err != nil {
+		return err
+	}
+	if err := yaml.Unmarshal(b, &vb); err != nil {
+		return err
+	}
+	for _, v := range []map[string]any{va, vb} {
+		delete(v, "policies")
+		if r, ok := v["remote"].(map[string]any); ok {
+			delete(r, "users")
+		}
+	}
+	if !reflect.DeepEqual(va, vb) {
+		return errors.New("something besides the users and policies changed")
+	}
+	return nil
 }
 
 // sameUsers compares the users of two States.

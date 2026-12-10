@@ -25,6 +25,21 @@ func NewEditor(orig *State) *Editor {
 // Dirty reports whether anything was edited.
 func (e *Editor) Dirty() bool { return len(Changes(e.Orig, e.Cur)) > 0 }
 
+// ErrLocked is returned for an edit of a user whose access or tool policies name a ${VAR}.
+var ErrLocked = errors.New("this user's access or tool policy names a ${VAR}, whose value is not known here; edit it by hand")
+
+// editable returns the user, or why it cannot be edited.
+func (e *Editor) editable(user string) (*User, error) {
+	u := e.Cur.Users[user]
+	switch {
+	case u == nil:
+		return nil, fmt.Errorf("no user %s", user)
+	case u.Locked:
+		return nil, ErrLocked
+	}
+	return u, nil
+}
+
 // ErrLastServer is returned when a user would be left reaching no server.
 var ErrLastServer = errors.New("a user needs at least one server; remove the user instead")
 
@@ -33,9 +48,9 @@ var ErrLastServer = errors.New("a user needs at least one server; remove the use
 // servers that are reached or in no bundle stay, in their order, and the reached servers they
 // do not cover are added by name, sorted.
 func (e *Editor) SetReach(user, server string, on bool) error {
-	u := e.Cur.Users[user]
-	if u == nil {
-		return fmt.Errorf("no user %s", user)
+	u, err := e.editable(user)
+	if err != nil {
+		return err
 	}
 	if e.Cur.Reaches(user, server) == on {
 		return nil
@@ -105,10 +120,10 @@ func (e *Editor) Tools(user, server string) *ToolFilter {
 
 // SetAllowed makes a user's tool policy on a server an allow list of names, in the order given;
 // with no names it is None, since an empty allow list is not a policy the config takes.
-func (e *Editor) SetAllowed(user, server string, names []string) {
-	u := e.Cur.Users[user]
-	if u == nil {
-		return
+func (e *Editor) SetAllowed(user, server string, names []string) error {
+	u, err := e.editable(user)
+	if err != nil {
+		return err
 	}
 	var allow []string
 	for _, n := range names {
@@ -118,15 +133,19 @@ func (e *Editor) SetAllowed(user, server string, names []string) {
 	}
 	if len(allow) == 0 {
 		u.Tools[server] = &ToolFilter{None: true}
-		return
+		return nil
 	}
 	u.Tools[server] = &ToolFilter{Allow: allow}
+	return nil
 }
 
 // ToggleTool ticks or unticks one tool of a user on a server, among the listed tools. The policy
 // becomes an allow list of the tools it lets through: the listed ones, and the names an allow
 // list held that the server does not list now.
-func (e *Editor) ToggleTool(user, server, tool string, listed []string) {
+func (e *Editor) ToggleTool(user, server, tool string, listed []string) error {
+	if _, err := e.editable(user); err != nil {
+		return err
+	}
 	f := e.Tools(user, server)
 	var names []string
 	if f != nil && f.Allow != nil {
@@ -146,7 +165,7 @@ func (e *Editor) ToggleTool(user, server, tool string, listed []string) {
 	} else {
 		names = append(names, tool)
 	}
-	e.SetAllowed(user, server, sortedLike(names, f))
+	return e.SetAllowed(user, server, sortedLike(names, f))
 }
 
 // sortedLike orders names: those an allow list held first, in its order, then the rest sorted.
@@ -171,10 +190,13 @@ func sortedLike(names []string, f *ToolFilter) []string {
 
 // ClearTools removes a user's tool policy on a server, so that every tool, also those the server
 // adds later, is let through.
-func (e *Editor) ClearTools(user, server string) {
-	if u := e.Cur.Users[user]; u != nil {
-		delete(u.Tools, server)
+func (e *Editor) ClearTools(user, server string) error {
+	u, err := e.editable(user)
+	if err != nil {
+		return err
 	}
+	delete(u.Tools, server)
+	return nil
 }
 
 // AddUser adds a user that reaches nothing yet. The name and address are checked as config
@@ -185,6 +207,8 @@ func (e *Editor) AddUser(name, email string) error {
 		return errors.New("a user name is lower-case letters, digits, '.', '_' and '-', starts with a letter or digit and is at most 63 characters")
 	case e.Cur.Users[name] != nil:
 		return fmt.Errorf("the user %s exists", name)
+	case e.Orig.Users[name] != nil:
+		return fmt.Errorf("the user %s was removed since the last save; save first, then add it again", name)
 	case e.Cur.Tokens[name]:
 		return fmt.Errorf("%s is the name of a token; a user needs another name", name)
 	}

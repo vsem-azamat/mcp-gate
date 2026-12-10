@@ -60,7 +60,24 @@ func (b accessBackend) Check(ctx context.Context, data []byte) ([]string, error)
 	return w, err
 }
 
-func (b accessBackend) Reload(ctx context.Context) error { return b.client.Reload(ctx) }
+// Reload reloads the gate, and fails when the gate serves another file than the one edited.
+func (b accessBackend) Reload(ctx context.Context) error {
+	served, err := b.client.Reload(ctx)
+	if err != nil {
+		return err
+	}
+	if !sameFile(served, b.path) {
+		return fmt.Errorf("the gate serves %s, not %s; nothing it serves changed", served, b.path)
+	}
+	return nil
+}
+
+// sameFile reports whether two paths name the same file.
+func sameFile(a, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
+}
 
 func (b accessBackend) Save(old, data []byte) (*access.Saved, error) {
 	return access.Save(b.path, old, data, time.Now())

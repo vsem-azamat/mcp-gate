@@ -48,6 +48,8 @@ func (f *fakeBackend) Check(data []byte) ([]string, error) {
 	return []string{"a warning"}, nil
 }
 
+func (f *fakeBackend) ConfigPath() string { return "/etc/mcp-gate/gate.yaml" }
+
 func (f *fakeBackend) Reload(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -71,7 +73,7 @@ func serve(t *testing.T, b Backend, opts Options) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: Handler(b, opts), ConnContext: ConnContext, ReadHeaderTimeout: time.Second}
+	srv := &http.Server{Handler: Handler(b, opts), ConnContext: ConnContext(opts), ReadHeaderTimeout: time.Second}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -127,10 +129,10 @@ func TestRequests(t *testing.T) {
 	if _, err := c.Check(ctx, []byte("bad")); !errors.As(err, &re) || !strings.Contains(re.Msg, "email") {
 		t.Errorf("check of a bad file = %v", err)
 	}
-	if err := c.Reload(ctx); err != nil {
-		t.Errorf("reload: %v", err)
+	if cfg, err := c.Reload(ctx); err != nil || cfg != "/etc/mcp-gate/gate.yaml" {
+		t.Errorf("reload: %s, %v", cfg, err)
 	}
-	if err := c.Reload(ctx); !errors.As(err, &re) || re.Msg != "the config does not load" {
+	if _, err := c.Reload(ctx); !errors.As(err, &re) || re.Msg != "the config does not load" {
 		t.Errorf("failing reload = %v", err)
 	}
 	if _, err := c.Check(ctx, make([]byte, maxBodyBytes+1)); err == nil || !strings.Contains(err.Error(), "too large") {

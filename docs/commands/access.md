@@ -27,7 +27,7 @@ It needs no secrets: it reads the config without expanding `${VAR}`, and asks th
 
 | Pane | Shows | Keys |
 | --- | --- | --- |
-| Users | `remote.users`, with how many bundle servers each reaches; the detail line shows the address and `access` | `a` add (name and address, checked as `mcp-gate check` checks them), `x` remove (also removes `policies.<user>`) |
+| Users | `remote.users`, with how many bundle servers each reaches; the detail line shows the address and `access` | `a` add (name and address, checked as `mcp-gate check` checks them), `x` remove (also removes `policies.<user>`; save before adding the same name again) |
 | Servers | every server of every bundle, `[x]` when the user reaches it, `off` when disabled, and the tools the user may call out of those the gate lists | `space` toggles whether the user reaches the server |
 | Tools | the tools the gate lists for the server: `read` (`readOnlyHint`), `write` (annotated, not read-only) or `?` (no annotations), and names the policy allows that the server does not list; the detail line shows the description | `space` toggle, `a` all listed, `r` only the read-only ones, `n` none, `c` clear the policy |
 
@@ -36,7 +36,8 @@ It needs no secrets: it reads the config without expanding `${VAR}`, and asks th
 ## How edits map to the config
 
 - **Servers**: a user reaches a server when `access` names it or a bundle that holds it. A toggle rewrites `access` from the list it had when the UI opened: bundles whose servers are all still reached stay, servers stay or go, and servers not covered are added by name. Unticking one server of `[home]` gives `[lights]`; ticking it again gives `[home]` back. A user must reach at least one server; to take everything away, remove the user.
-- **Tools**: a toggle or a preset writes `policies.<user>.servers.<server>.tools` as an `allow` list of the ticked names, so that a tool the server adds later is not ticked. A toggle keeps allowed names the server does not list now (they show as `not listed`); `r` and `a` write only listed names. With nothing ticked it writes `tools: none`: never `allow: []`, which on a server's own filter means every tool and which a policy refuses. `c` removes the `tools` filter, so every tool, now and later, is let through; a server entry left without filters, and a user's policy left without servers, are removed. `prompts` and `resources` filters are kept as they are. A `deny` list becomes the equivalent `allow` list on the first toggle.
+- **Tools**: a toggle or a preset writes `policies.<user>.servers.<server>.tools` as an `allow` list of the ticked names, so that a tool the server adds later is not ticked. A toggle keeps allowed names the server does not list now (they show as `not listed`); `r` and `a` write only listed names. With nothing ticked it writes `tools: none`: never `allow: []`, which on a server's own filter means every tool and which a policy refuses. `c` removes the `tools` filter, so every tool, now and later, is let through; a server entry left without filters, and a user's policy left without servers, are removed. `prompts` and `resources` filters are kept as they are. A `deny` list becomes the equivalent `allow` list on the first toggle. `a` and `r` need the gate's list of the server's tools, and are refused without it.
+- **Variables**: a user whose `access` or tool policies name a `${VAR}` cannot be edited here, since what the gate expands it to is not known; edit it by hand.
 
 ## Save
 
@@ -44,9 +45,9 @@ It needs no secrets: it reads the config without expanding `${VAR}`, and asks th
 
 1. The new file is built from the one read: only the edited entries are written anew, in the style (block or flow) they had, and every other line, comment and blank line stays byte for byte. Entries under a YAML anchor or merge key are refused; edit those by hand.
 2. It is checked as [`check`](check.md) checks it, by the running gate with its own environment; when the gate is not reachable, here with this shell's environment, which usually lacks the secrets of `gate.env`, so start the gate first. A file that fails is not written and the error is shown whole.
-3. When the file on disk changed since the UI read it, nothing is written: quit and open it again.
+3. When the file on disk changed since the UI read it, nothing is written: quit and open it again. A file that mixes CRLF and LF line ends is refused too, and so, for root, is a directory that another user owns or may write.
 4. The previous file is copied to `<file>.bak-<UTC time>` with its mode, and the new one written to a temporary file in the same directory, with the previous mode and owner, synced and renamed over it. A symlink is followed.
-5. The gate reloads through the control socket, and the outcome is shown. When the reload fails, the previous file is written back, so the file on disk is what the gate serves. When the gate is not reachable, the new file stays and applies at the gate's next start or reload.
+5. The gate reloads through the control socket, and the outcome is shown. When the reload fails, or the gate serves another file than `-config` names, the previous file is written back, so the file on disk is what the gate serves. When the gate is not reachable, the new file stays and applies at the gate's next start or reload; when the gate took the reload but did not answer, the new file stays and the outcome is in its log.
 
 Removing a user, or the access to a bundle, ends that user's tokens for it at once, as any reload does (see [Remote access](../configuration/README.md#remote-access)).
 

@@ -74,6 +74,8 @@ type Options struct {
 	// does, with the gate's environment.
 	CheckConfig  func(data []byte) (warnings []string, err error)
 	ReloadConfig func(ctx context.Context) error
+	// ConfigPath is the absolute path of the config file ReloadConfig reads.
+	ConfigPath string
 }
 
 // Gate is a configured mcp-gate. What a reload can change is in an immutable snapshot that every

@@ -194,7 +194,7 @@ func TestToolPolicies(t *testing.T) {
 	listed := []string{"list", "set", "status"}
 	t.Run("toggle in a block filter", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.ToggleTool("guest", "lights", "set", listed) })
+		out := edit(t, commented, func(e *Editor) { _ = e.ToggleTool("guest", "lights", "set", listed) })
 		removed, added := changedLines(commented, out)
 		if len(removed) != 1 || len(added) != 1 || added[0] != "          allow: [status, list, set]" {
 			t.Errorf("removed %q, added %q", removed, added)
@@ -203,8 +203,8 @@ func TestToolPolicies(t *testing.T) {
 	t.Run("last tool is none", func(t *testing.T) {
 		t.Parallel()
 		out := edit(t, commented, func(e *Editor) {
-			e.ToggleTool("guest", "lights", "status", listed)
-			e.ToggleTool("guest", "lights", "list", listed)
+			_ = e.ToggleTool("guest", "lights", "status", listed)
+			_ = e.ToggleTool("guest", "lights", "list", listed)
 		})
 		removed, added := changedLines(commented, out)
 		if len(removed) != 2 || strings.Join(added, "|") != "        tools: none" {
@@ -216,14 +216,14 @@ func TestToolPolicies(t *testing.T) {
 	})
 	t.Run("deny list becomes an allow list", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.ToggleTool("guest", "shop", "look", []string{"buy", "look", "cart"}) })
+		out := edit(t, commented, func(e *Editor) { _ = e.ToggleTool("guest", "shop", "look", []string{"buy", "look", "cart"}) })
 		if !strings.Contains(out, "        tools: {allow: [cart]}\n") {
 			t.Errorf("shop policy:\n%s", out)
 		}
 	})
 	t.Run("new policy for a user without one", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.SetAllowed("owner", "lights", []string{"status"}) })
+		out := edit(t, commented, func(e *Editor) { _ = e.SetAllowed("owner", "lights", []string{"status"}) })
 		removed, added := changedLines(commented, out)
 		want := "  owner:\n    servers:\n      lights:\n        tools: {allow: [status]}"
 		if len(removed) != 0 || strings.Join(added, "\n") != want {
@@ -232,7 +232,7 @@ func TestToolPolicies(t *testing.T) {
 	})
 	t.Run("clear keeps prompts", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.ClearTools("guest", "lights") })
+		out := edit(t, commented, func(e *Editor) { _ = e.ClearTools("guest", "lights") })
 		removed, added := changedLines(commented, out)
 		if len(added) != 0 || strings.Join(removed, "|") != "        tools:|          allow: [status, list]" {
 			t.Errorf("removed %q, added %q", removed, added)
@@ -240,21 +240,21 @@ func TestToolPolicies(t *testing.T) {
 	})
 	t.Run("clear the last filter prunes the policy", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.ClearTools("guest", "shop") })
+		out := edit(t, commented, func(e *Editor) { _ = e.ClearTools("guest", "shop") })
 		if strings.Contains(out, "shop:\n        tools") || !strings.Contains(out, "prompts: none\n\nservers:") {
 			t.Errorf("shop policy not pruned:\n%s", out)
 		}
 	})
 	t.Run("read-only preset with none read-only", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.SetAllowed("guest", "lights", nil) })
+		out := edit(t, commented, func(e *Editor) { _ = e.SetAllowed("guest", "lights", nil) })
 		if !strings.Contains(out, "        tools: none\n") || strings.Contains(out, "allow: []") {
 			t.Errorf("lights policy:\n%s", out)
 		}
 	})
 	t.Run("dollar in a tool name", func(t *testing.T) {
 		t.Parallel()
-		out := edit(t, commented, func(e *Editor) { e.SetAllowed("owner", "lights", []string{"pay$now"}) })
+		out := edit(t, commented, func(e *Editor) { _ = e.SetAllowed("owner", "lights", []string{"pay$now"}) })
 		if !strings.Contains(out, "pay$$now") {
 			t.Errorf("a $ was not escaped:\n%s", out)
 		}
@@ -292,7 +292,7 @@ func TestAddAndRemoveUsers(t *testing.T) {
 			t.Errorf("incomplete = %v", got)
 		}
 		_ = e.SetReach("newbie", "lights", true)
-		e.SetAllowed("newbie", "lights", []string{"status"})
+		_ = e.SetAllowed("newbie", "lights", []string{"status"})
 		e.RemoveUser("guest")
 	})
 	removed, added := changedLines(commented, out)
@@ -320,8 +320,8 @@ func TestCommentsSurviveEveryEdit(t *testing.T) {
 		_ = e.SetReach("owner", "shop", false)
 		_ = e.SetReach("guest", "bills", true)
 		_ = e.SetReach("friend", "bills", true)
-		e.ToggleTool("guest", "lights", "set", []string{"set", "status"})
-		e.SetAllowed("friend", "lights", []string{"status"})
+		_ = e.ToggleTool("guest", "lights", "set", []string{"set", "status"})
+		_ = e.SetAllowed("friend", "lights", []string{"status"})
 	})
 	for _, line := range strings.Split(commented, "\n") {
 		if t2 := strings.TrimSpace(line); strings.HasPrefix(t2, "#") && strings.Count(out, t2) != 1 {
@@ -361,7 +361,7 @@ func TestChanges(t *testing.T) {
 	st, _ := ReadState([]byte(commented))
 	e := NewEditor(st)
 	_ = e.SetReach("owner", "bills", false)
-	e.SetAllowed("guest", "lights", nil)
+	_ = e.SetAllowed("guest", "lights", nil)
 	e.RemoveUser("friend")
 	got := Changes(e.Orig, e.Cur)
 	var b strings.Builder
@@ -392,9 +392,10 @@ func TestSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Path != target || s.Backup != target+".bak-20261210T150405Z" {
+	if want, _ := filepath.EvalSymlinks(target); s.Path != want || s.Backup != s.Path+".bak-20261210T150405Z" {
 		t.Errorf("saved = %+v", s)
 	}
+	target = s.Path
 	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
 		t.Error("the symlink was replaced")
 	}
@@ -473,11 +474,85 @@ func TestEveryToggle(t *testing.T) {
 		for _, srv := range st.BundleServers() {
 			edit(t, commented, func(e *Editor) { _ = e.SetReach(user, srv, !e.Cur.Reaches(user, srv)) })
 			for _, tool := range listed {
-				edit(t, commented, func(e *Editor) { e.ToggleTool(user, srv, tool, listed) })
+				edit(t, commented, func(e *Editor) { _ = e.ToggleTool(user, srv, tool, listed) })
 			}
-			edit(t, commented, func(e *Editor) { e.ClearTools(user, srv) })
-			edit(t, commented, func(e *Editor) { e.SetAllowed(user, srv, nil) })
+			edit(t, commented, func(e *Editor) { _ = e.ClearTools(user, srv) })
+			edit(t, commented, func(e *Editor) { _ = e.SetAllowed(user, srv, nil) })
 		}
 		edit(t, commented, func(e *Editor) { e.RemoveUser(user) })
+	}
+}
+
+func TestVariableLocksUser(t *testing.T) {
+	t.Parallel()
+	doc := strings.Replace(commented, "tools: {deny: [buy]}", `tools: {deny: ["${DANGER}"]}`, 1)
+	st, err := ReadState([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Users["guest"].Locked || st.Users["owner"].Locked {
+		t.Fatal("locks are wrong")
+	}
+	e := NewEditor(st)
+	if err := e.ToggleTool("guest", "shop", "read", []string{"read", "delete_all"}); !errors.Is(err, ErrLocked) {
+		t.Errorf("toggle = %v", err)
+	}
+	if err := e.SetReach("guest", "bills", true); !errors.Is(err, ErrLocked) {
+		t.Errorf("reach = %v", err)
+	}
+	if err := e.ClearTools("guest", "shop"); !errors.Is(err, ErrLocked) {
+		t.Errorf("clear = %v", err)
+	}
+	if e.Dirty() {
+		t.Error("a locked user was edited")
+	}
+	// $$ is a literal $, not a variable.
+	st, _ = ReadState([]byte(strings.Replace(commented, "tools: {deny: [buy]}", `tools: {deny: ["$${X}"]}`, 1)))
+	if st.Users["guest"].Locked || st.Users["guest"].Tools["shop"].Deny[0] != "${X}" {
+		t.Error("$$ read as a variable")
+	}
+}
+
+func TestReaddRemovedUserRefused(t *testing.T) {
+	t.Parallel()
+	st, _ := ReadState([]byte(commented))
+	e := NewEditor(st)
+	e.RemoveUser("guest")
+	if err := e.AddUser("guest", "other@example.com"); err == nil || !strings.Contains(err.Error(), "save first") {
+		t.Errorf("re-adding a removed user = %v", err)
+	}
+}
+
+func TestMixedLineEndsRefused(t *testing.T) {
+	t.Parallel()
+	doc := strings.Replace(commented, "version: 1\n", "version: 1\r\n", 1)
+	st, _ := ReadState([]byte(doc))
+	e := NewEditor(st)
+	_ = e.SetReach("owner", "bills", false)
+	if _, err := Render([]byte(doc), e.Orig, e.Cur); err == nil || !strings.Contains(err.Error(), "line ends") {
+		t.Errorf("mixed line ends = %v", err)
+	}
+}
+
+func TestBackupNameTaken(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gate.yaml")
+	if err := os.WriteFile(path, []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 15, 4, 5, 0, time.UTC)
+	if _, err := Save(path, []byte("a\n"), []byte("b\n"), now); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Save(path, []byte("b\n"), []byte("c\n"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(s.Backup, ".bak-20261210T150405Z-1") {
+		t.Errorf("second backup = %s", s.Backup)
+	}
+	if got, _ := os.ReadFile(s.Backup); string(got) != "b\n" {
+		t.Errorf("second backup holds %q", got)
 	}
 }

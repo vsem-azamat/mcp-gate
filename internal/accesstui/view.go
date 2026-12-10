@@ -57,7 +57,7 @@ func (m *Model) render() string {
 	case modeAddUser:
 		body = m.box("Add a user", w, bodyH, true, m.formLines())
 	case modeConfirmSave:
-		body = m.box("Save "+clean(m.path), w, bodyH, true, m.changeLines())
+		body = m.box("Save "+clean(m.path), w, bodyH, true, m.changeLines(bodyH-3))
 	case modeSignins, modeConfirmRevoke:
 		cursor := -1
 		if len(m.grants) > 0 {
@@ -216,9 +216,13 @@ func (m *Model) formLines() []string {
 	}
 }
 
-func (m *Model) changeLines() []string {
+func (m *Model) changeLines(room int) []string {
 	out := []string{"", "These changes go into the config file; the previous one is kept as a backup:", ""}
-	for _, c := range m.changes {
+	for i, c := range m.changes {
+		if len(out) == room-1 && i < len(m.changes)-1 {
+			out = append(out, fmt.Sprintf("  … and %d more changes", len(m.changes)-i))
+			break
+		}
 		out = append(out, "  "+clean(c.User)+": "+clean(c.Text))
 	}
 	return out

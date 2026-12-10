@@ -39,12 +39,22 @@ func Save(path string, old, data []byte, now time.Time) (*Saved, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", target)
 	}
+	if err := safeDir(filepath.Dir(target)); err != nil {
+		return nil, err
+	}
 	if err := unchanged(target, old); err != nil {
 		return nil, err
 	}
 	backup := target + ".bak-" + now.UTC().Format(backupTime)
-	if err := writeNew(backup, old, fi); err != nil {
-		return nil, fmt.Errorf("backup: %w", err)
+	for i := 1; ; i++ {
+		err := writeNew(backup, old, fi)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || i > 9 {
+			return nil, fmt.Errorf("backup: %w", err)
+		}
+		backup = fmt.Sprintf("%s.bak-%s-%d", target, now.UTC().Format(backupTime), i)
 	}
 	if err := replace(target, old, data, fi); err != nil {
 		return nil, err
@@ -59,6 +69,22 @@ func Restore(s *Saved, data, old []byte) error {
 		return err
 	}
 	return replace(s.Path, data, old, fi)
+}
+
+// safeDir refuses, for root, a directory another user owns or may write: that user could swap
+// the path while root writes there.
+func safeDir(dir string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if uid, _ := owner(fi); uid != 0 || fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s belongs to, or is writable by, another user than root: run as the user who owns the config", dir)
+	}
+	return nil
 }
 
 // unchanged checks that the file holds want.

@@ -150,6 +150,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case toolsMsg:
+		defer func() { m.tool = clamp(m.tool, len(m.toolRows())) }()
 		if msg.err != nil {
 			m.gateDown = errors.Is(msg.err, control.ErrUnreachable)
 			if m.gateDown {
@@ -330,7 +331,7 @@ func (m *Model) toggleServer() {
 	}
 	on := !m.ed.Cur.Reaches(u, s)
 	if err := m.ed.SetReach(u, s, on); err != nil {
-		m.setStatus(true, "%s", err.Error())
+		m.setStatus(true, "%s", clean(err.Error()))
 		return
 	}
 	m.setStatus(false, "")
@@ -343,13 +344,19 @@ func (m *Model) toolsKey(key string) {
 	}
 	rows := m.toolRows()
 	listed := m.listedNames(s)
+	if _, known := m.tools[s]; (key == "a" || key == "r") && (!known || len(listed) == 0) {
+		// Without the list, "all" or "read-only" would write tools: none.
+		m.setStatus(true, "The gate's list of tools of %s is not known: tick tools one by one, or c for no policy.", clean(s))
+		return
+	}
+	var err error
 	switch key {
 	case "space", "enter":
 		if m.tool < len(rows) {
-			m.ed.ToggleTool(u, s, rows[m.tool].name, listed)
+			err = m.ed.ToggleTool(u, s, rows[m.tool].name, listed)
 		}
 	case "a":
-		m.ed.SetAllowed(u, s, listed)
+		err = m.ed.SetAllowed(u, s, listed)
 	case "r":
 		var ro []string
 		for _, t := range m.tools[s].Tools {
@@ -357,18 +364,24 @@ func (m *Model) toolsKey(key string) {
 				ro = append(ro, t.Name)
 			}
 		}
-		m.ed.SetAllowed(u, s, ro)
-		if len(ro) == 0 {
+		err = m.ed.SetAllowed(u, s, ro)
+		if err == nil && len(ro) == 0 {
 			m.setStatus(false, "No listed tool is read-only: tools: none.")
 			return
 		}
 	case "n":
-		m.ed.SetAllowed(u, s, nil)
+		err = m.ed.SetAllowed(u, s, nil)
 	case "c":
-		m.ed.ClearTools(u, s)
-		m.setStatus(false, "No tool policy: every tool, also those the server adds later.")
-		return
+		if err = m.ed.ClearTools(u, s); err == nil {
+			m.setStatus(false, "No tool policy: every tool, also those the server adds later.")
+			return
+		}
 	default:
+		return
+	}
+	m.tool = clamp(m.tool, len(m.toolRows()))
+	if err != nil {
+		m.setStatus(true, "%s", clean(err.Error()))
 		return
 	}
 	m.setStatus(false, "")
@@ -468,8 +481,12 @@ func (m *Model) save(data []byte) tea.Cmd {
 			return savedMsg{err: err, stage: "write"}
 		}
 		if err := m.backend.Reload(m.ctx); err != nil {
-			if errors.Is(err, control.ErrUnreachable) {
+			switch {
+			case errors.Is(err, control.ErrUnreachable):
 				return savedMsg{data: data, backup: saved.Backup, warnings: warnings, noGate: true}
+			case errors.Is(err, control.ErrNoAnswer):
+				// The reload may have applied the file: it stays, and the log tells.
+				return savedMsg{err: fmt.Errorf("%w; the new file stays in place (backup %s): see the gate's log", err, saved.Backup), stage: "reload"}
 			}
 			if rerr := m.backend.Restore(saved, data, old); rerr != nil {
 				return savedMsg{err: fmt.Errorf("%w; restoring the previous file failed too: %w", err, rerr), stage: "reload"}
