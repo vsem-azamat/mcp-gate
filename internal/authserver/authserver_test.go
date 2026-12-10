@@ -89,6 +89,9 @@ func TestClientIDMetadataDocument(t *testing.T) {
 	if uris, err := s.clientRedirectURIs(ctx, id); err != nil || len(uris) != 1 {
 		t.Fatalf("good document: %v %v", uris, err)
 	}
+	if uris, err := s.clientRedirectURIs(ctx, id); err != nil || len(uris) != 1 { // from the cache
+		t.Fatalf("good document: %v %v", uris, err)
+	}
 	for _, bad := range []string{
 		"https://chat.example.com/other.json",    // names another client_id
 		"https://chat.example.com/redirect.json", // redirects
@@ -99,6 +102,7 @@ func TestClientIDMetadataDocument(t *testing.T) {
 		"https://chat.example.com:8443/oauth/client.json", // port
 		"http://chat.example.com/oauth/client.json",       // not https
 		"https://chat.example.com/",                       // no path
+		"https://chat.example.com/oauth/client.json?x=1",  // a query
 	} {
 		if _, err := s.clientRedirectURIs(ctx, bad); err == nil {
 			t.Errorf("%s was accepted", bad)
@@ -106,38 +110,72 @@ func TestClientIDMetadataDocument(t *testing.T) {
 	}
 }
 
-func TestRegistrationLimitsKeepClientsWithGrants(t *testing.T) {
+func TestRegistrationLimits(t *testing.T) {
 	s := testServer(t, nil)
 	now := time.Now()
 	s.now = func() time.Time { return now }
-	register := func() (int, string) {
+	s.limits.now = s.now
+	register := func(addr string) int {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, PathRegister, strings.NewReader(`{"redirect_uris":["https://chat.example.com/callback"],"token_endpoint_auth_method":"none"}`))
 		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = addr
 		s.register(w, r)
-		var out map[string]any
-		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		id, _ := out["client_id"].(string)
-		return w.Code, id
+		return w.Code
 	}
-	_, keep := register()
-	s.st.Grants["g"] = &grant{User: "owner", Client: keep, Bundle: "home", RefreshHash: "h", ExpiresAt: now.Add(30 * 24 * time.Hour)}
-	for range maxClients + 5 {
-		now = now.Add(time.Second)
-		if code, _ := register(); code != http.StatusCreated {
+	for range limitRegister.burst {
+		if code := register("192.0.2.1:1000"); code != http.StatusCreated {
 			t.Fatalf("registration refused: %d", code)
 		}
 	}
-	if len(s.st.Clients) > maxClients || s.st.Clients[keep] == nil {
-		t.Fatalf("%d clients, kept the one with a grant: %v", len(s.st.Clients), s.st.Clients[keep] != nil)
+	if register("192.0.2.1:1001") == http.StatusCreated {
+		t.Fatal("an address registered past its limit")
 	}
-	// Unused clients are forgotten after a day; the one with a grant stays.
-	now = now.Add(unusedClientTTL + time.Minute)
-	s.mu.Lock()
-	s.sweepLocked()
-	s.mu.Unlock()
-	if len(s.st.Clients) != 1 || s.st.Clients[keep] == nil {
-		t.Fatalf("after a day: %d clients", len(s.st.Clients))
+	if register("[2001:db8::1]:1") != http.StatusCreated || register("[2001:db8::2]:1") != http.StatusCreated {
+		t.Fatal("another address was refused")
+	}
+	if _, err := os.Stat(s.path); err == nil {
+		t.Fatal("a registration wrote the state file")
+	}
+
+	// New clients past the limit: the young ones are kept, so a flood cannot end a sign-in.
+	for i := len(s.fresh); i < maxFreshClients; i++ {
+		s.fresh[randomToken()] = &client{CreatedAt: now}
+	}
+	if register("198.51.100.1:1") == http.StatusCreated {
+		t.Fatal("a registration evicted a client that may be signing in")
+	}
+	now = now.Add(freshClientGrace)
+	if register("198.51.100.2:1") != http.StatusCreated || len(s.fresh) != maxFreshClients {
+		t.Fatalf("an old new client was not evicted: %d", len(s.fresh))
+	}
+}
+
+func TestAddrKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"192.0.2.1:80": "192.0.2.1", "[2001:db8:1:2:3::4]:1": "2001:db8:1:2::/64", "[::ffff:192.0.2.1]:5": "192.0.2.1", "nonsense": "nonsense",
+	} {
+		if got := addrKey(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestSealer(t *testing.T) {
+	a, b := newSealer(), newSealer()
+	v := request{Client: "c", Binding: "k"}
+	sealed := a.seal(sealConsent, v)
+	var got request
+	if err := a.open(sealConsent, sealed, &got); err != nil || got != v {
+		t.Fatalf("%v %+v", err, got)
+	}
+	if a.open(sealSignin, sealed, &got) == nil || b.open(sealConsent, sealed, &got) == nil {
+		t.Fatal("a sealed value opened for another purpose or with another key")
+	}
+	tampered := []byte(sealed)
+	tampered[len(tampered)/2] ^= 1
+	if a.open(sealConsent, string(tampered), &got) == nil {
+		t.Fatal("a changed value opened")
 	}
 }
 
@@ -198,7 +236,7 @@ func TestStateFileMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "remote", "state.json")
 	st := newState()
-	st.Subjects["owner"] = "111"
+	st.Subjects["owner"] = &subjectRecord{Issuer: "i", Email: "owner@example.com", Subject: "111"}
 	if err := st.save(path); err != nil {
 		t.Fatal(err)
 	}

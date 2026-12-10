@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -65,7 +68,7 @@ func remoteDoc(t *testing.T, addr, issuer, users, extra string) string {
 	head := fmt.Sprintf(`remote:
   url: http://%s
   listen: {addr: "%s"}
-  login: {issuer: "%s", clientID: gate-client, clientSecret: gate-secret}
+  login: {issuer: "%s", clientID: gate-client, clientSecret: gate-secret, authoritativeDomains: [example.com]}
   clients:
     redirectURIs: ["%s"]
   bundles:
@@ -95,15 +98,58 @@ func startRemote(t *testing.T, users, extra string, o gateOpts) *remoteGate {
 	return &remoteGate{running: r, url: "http://" + addr, oidc: p, doc: doc}
 }
 
-// noFollow is a client that stops at the test redirect URI.
-var noFollow = &http.Client{
-	CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-		if strings.HasPrefix(req.URL.String(), remoteCallback) {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	},
-	Timeout: 10 * time.Second,
+// newBrowser is a client with cookies that follows redirects until the test redirect URI.
+func newBrowser() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{
+		Jar: jar,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			if strings.HasPrefix(req.URL.String(), remoteCallback) {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+		Timeout: 10 * time.Second,
+	}
+}
+
+// noFollow is a browser shared by tests that need no cookies of their own.
+var noFollow = newBrowser()
+
+var consentRequest = regexp.MustCompile(`name="request" value="([^"]+)"`)
+
+// browse opens an authorization URL in a browser and confirms the consent page; it returns the
+// last response: the redirect to the client, or an error page.
+func browse(ctx context.Context, b *http.Client, authorizeURL string) (*http.Response, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
+	res, err := b.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	m := consentRequest.FindSubmatch(body)
+	if res.StatusCode != http.StatusOK || m == nil {
+		res.Body = io.NopCloser(strings.NewReader(string(body)))
+		return res, nil
+	}
+	u, _ := url.Parse(authorizeURL)
+	u.RawQuery = ""
+	return postConsent(ctx, b, u.String(), html.UnescapeString(string(m[1])))
+}
+
+// postConsent confirms a consent page's request.
+func postConsent(ctx context.Context, b *http.Client, action, request string) (*http.Response, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, action, strings.NewReader(url.Values{"request": {request}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res, err := b.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	res.Body = io.NopCloser(strings.NewReader(string(body)))
+	return res, nil
 }
 
 // register registers a public client and returns its ID.
@@ -158,8 +204,7 @@ func (rg *remoteGate) authorize(t *testing.T, clientID, bundle, challenge string
 		"client_id": {clientID}, "redirect_uri": {remoteCallback}, "response_type": {"code"}, "state": {"client-state"},
 		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "resource": {rg.url + "/" + bundle + "/mcp"},
 	}
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, rg.url+"/oauth/authorize?"+q.Encode(), nil)
-	res, err := noFollow.Do(req)
+	res, err := browse(t.Context(), noFollow, rg.url+"/oauth/authorize?"+q.Encode())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,6 +477,97 @@ func TestRemoteTokens(t *testing.T) {
 			t.Fatalf("exchange %v: %d %v", f, status, out)
 		}
 	}
+
+	// Another client replaying a used code cannot revoke what it issued.
+	verifier, challenge = pkce()
+	q = rg.authorize(t, clientID, "home", challenge, ownerAccount)
+	form = url.Values{"grant_type": {"authorization_code"}, "code": {q.Get("code")}, "client_id": {clientID}, "redirect_uri": {remoteCallback}, "code_verifier": {verifier}}
+	status, kept := rg.token(t, form)
+	if status != http.StatusOK {
+		t.Fatalf("exchange: %d", status)
+	}
+	form.Set("client_id", str(t, other, "client_id"))
+	if status, _ := rg.token(t, form); status != http.StatusBadRequest {
+		t.Fatalf("replay by another client: %d", status)
+	}
+	if _, err := rg.connectRemote(t, "home", str(t, kept, "access_token")); err != nil {
+		t.Fatalf("another client's replay ended the grant: %v", err)
+	}
+}
+
+// TestRemoteBrowserBinding checks that a sign-in finishes only in the browser that started it.
+func TestRemoteBrowserBinding(t *testing.T) {
+	rg := startRemote(t, "", "", gateOpts{})
+	rg.oidc.SignIn(ownerAccount)
+	_, reg := rg.register(t, remoteCallback)
+	_, challenge := pkce()
+	authURL := rg.url + "/oauth/authorize?" + url.Values{
+		"client_id": {str(t, reg, "client_id")}, "redirect_uri": {remoteCallback}, "response_type": {"code"},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "resource": {rg.url + "/home/mcp"},
+	}.Encode()
+
+	// The consent page's request confirmed from another browser, as a form another site posts.
+	victim := newBrowser()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, authURL, nil)
+	res, err := victim.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("X-Frame-Options") != "DENY" || !strings.Contains(string(body), "127.0.0.1:1") {
+		t.Fatalf("consent page: %d %v", res.StatusCode, res.Header)
+	}
+	m := consentRequest.FindSubmatch(body)
+	res, err = postConsent(t.Context(), newBrowser(), rg.url+"/oauth/authorize", html.UnescapeString(string(m[1]))) //nolint:bodyclose // read and closed by postConsent
+	if err != nil || res.StatusCode != http.StatusBadRequest || res.Header.Get("Location") != "" {
+		t.Fatalf("a confirmation without the cookie: %v %v", err, res)
+	}
+
+	// The provider's answer to one browser's sign-in, opened in another.
+	stop := newBrowser()
+	stop.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	stop.Jar = victim.Jar
+	res, err = postConsent(t.Context(), stop, rg.url+"/oauth/authorize", html.UnescapeString(string(m[1]))) //nolint:bodyclose // read and closed by postConsent
+	if err != nil || res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("confirmation: %v %v", err, res)
+	}
+	res, err = browse(t.Context(), newBrowser(), res.Header.Get("Location")) //nolint:bodyclose // read and closed by browse
+	if err != nil || res.StatusCode != http.StatusBadRequest || res.Header.Get("Location") != "" {
+		t.Fatalf("the provider's answer in another browser: %v %v", err, res)
+	}
+}
+
+// TestRemoteIdentity checks who may sign in as a user: outside the provider's own domains only
+// the account in the config, and never a look-alike address; and that changing a user's
+// address ends the sign-ins of the old one.
+func TestRemoteIdentity(t *testing.T) {
+	users := "    owner: {email: owner@example.com, access: [home]}\n    far: {email: far@example.org, access: [home]}\n" +
+		"    pinned: {email: pinned@example.org, subject: \"333\", access: [home]}\n"
+	rg := startRemote(t, users, "", gateOpts{})
+	_, reg := rg.register(t, remoteCallback)
+	clientID := str(t, reg, "client_id")
+	_, challenge := pkce()
+	if q := rg.authorize(t, clientID, "home", challenge, testkit.OIDCAccount{Subject: "444", Email: "far@example.org", EmailVerified: true}); q.Get("error") != "access_denied" {
+		t.Fatalf("an address outside the provider's domains without subject: %v", q)
+	}
+	if !strings.Contains(rg.logs.String(), "remote.users.far.subject") {
+		t.Fatal("the refusal does not say how to admit the account")
+	}
+	rg.signIn(t, "home", testkit.OIDCAccount{Subject: "333", Email: "pinned@example.org", EmailVerified: true})
+	if q := rg.authorize(t, clientID, "home", challenge, testkit.OIDCAccount{Subject: "555", Email: "owner@example.co\u212a", EmailVerified: true}); q.Get("error") != "access_denied" {
+		t.Fatalf("a look-alike address: %v", q)
+	}
+
+	_, tokens := rg.signIn(t, "home", ownerAccount)
+	doc := strings.Replace(rg.doc, "owner: {email: owner@example.com", "owner: {email: new-owner@example.com", 1)
+	if err := rg.g.Reload(t.Context(), func() (*config.Config, error) { return parseConfig(t, doc), nil }); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rg.remoteGet(t, http.MethodPost, "/home/mcp", "Bearer "+str(t, tokens, "access_token"), ""); status != http.StatusUnauthorized {
+		t.Fatalf("the old address's token after the change: %d", status)
+	}
+	rg.signIn(t, "home", testkit.OIDCAccount{Subject: "666", Email: "new-owner@example.com", EmailVerified: true})
 }
 
 func TestRemoteIsolation(t *testing.T) {
@@ -520,8 +656,7 @@ func TestRemoteSDKClient(t *testing.T) {
 	rg := startRemote(t, "", "", gateOpts{})
 	rg.oidc.SignIn(ownerAccount)
 	fetch := func(ctx context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
-		res, err := noFollow.Do(req)
+		res, err := browse(ctx, newBrowser(), args.URL)
 		if err != nil {
 			return nil, err
 		}

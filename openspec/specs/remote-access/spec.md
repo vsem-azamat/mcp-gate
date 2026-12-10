@@ -55,12 +55,17 @@ The protected resource metadata of a bundle SHALL name as `resource` the bundle'
 
 ### Requirement: Clients
 
-Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, compared exactly. With `remote.clients.dynamicRegistration` (on by default), `/oauth/register` SHALL register a client whose redirect URIs are all allowed, with the token endpoint auth method `none`, `client_secret_post` or `client_secret_basic` (the default), and return a new random client ID, and for the last two a random secret, which the token endpoint SHALL then require; a registration with another redirect URI or another auth method SHALL be refused with `invalid_redirect_uri` or `invalid_client_metadata`. A metadata document client SHALL be public and SHALL NOT name another auth method. A client ID that is an https URL on a host of `remote.clients.metadataDocumentHosts` SHALL be read as a client ID metadata document: fetched over https without following redirects, within 5 seconds and 64 KiB, and accepted only when it is JSON whose `client_id` equals the URL and whose `redirect_uris` include the one requested. Any other client ID that was not registered SHALL be refused. At most 1000 registered clients SHALL be kept; a client unused for 30 days, and the oldest one past the limit, SHALL be forgotten together with its grants.
+Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, compared exactly. With `remote.clients.dynamicRegistration` (on by default), `/oauth/register` SHALL register a client whose redirect URIs are all allowed, with the token endpoint auth method `none`, `client_secret_post` or `client_secret_basic` (the default), and return a new random client ID, and for the last two a random secret, which the token endpoint SHALL then require; a registration with another redirect URI or another auth method SHALL be refused with `invalid_redirect_uri` or `invalid_client_metadata`. A metadata document client SHALL be public and SHALL NOT name another auth method. A client ID that is an https URL on a host of `remote.clients.metadataDocumentHosts` SHALL be read as a client ID metadata document: fetched over https without following redirects, within 5 seconds and 64 KiB, and accepted only when it is JSON whose `client_id` equals the URL and whose `redirect_uris` include the one requested. A document SHALL be read again at most every 5 minutes, failures included, and at most 4 SHALL be fetched at once; a URL with a query or a port SHALL NOT be read. Any other client ID that was not registered SHALL be refused. A registered client SHALL be kept only in memory until it is first used to sign someone in, so that registrations do not write the state file: at most 1000 such clients, forgotten after a day, and past the limit the oldest one at least 15 minutes old, a registration being refused when none is. A client that signed someone in SHALL be kept in the state file until it is unused for 30 days and holds no grant; past 1000 such clients the oldest without a grant SHALL be forgotten.
 
 #### Scenario: Dynamic registration
 
 - **WHEN** a client registers with the redirect URI `https://chat.example.com/callback`, which the config allows, and another registers with `https://evil.example.com/cb`
 - **THEN** the first gets a client ID and the second `invalid_redirect_uri`
+
+#### Scenario: Registration flood
+
+- **WHEN** a client registers and its user goes to sign in, and meanwhile 1000 more registrations arrive from many addresses
+- **THEN** the first client's sign-in completes, and the state file is not written by any registration
 
 #### Scenario: Client ID metadata document
 
@@ -69,7 +74,7 @@ Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, 
 
 ### Requirement: Authorization
 
-`/oauth/authorize` SHALL take only `response_type=code` with a `code_challenge` of method `S256`, a known client, an allowed redirect URI of that client, and a `resource` that is the URL of a bundle; a request with an unknown client or a redirect URI that is not allowed SHALL get an error page and SHALL NOT be redirected, and any other error SHALL be sent to the redirect URI as `error` with the client's `state`. The gate SHALL then send the browser to the provider of `remote.login`, found by OpenID Connect discovery of its `issuer`, with a state, a nonce and PKCE of its own, kept for at most 10 minutes. On `/oauth/callback` it SHALL exchange the code, verify the ID token (signature, issuer, audience, expiry and nonce), and accept only a user of `remote.users` whose `email` equals the token's `email`, ignoring letter case, with `email_verified` true. A user with `subject` set SHALL also match the token's `sub`; for a user without it, the first accepted sign-in SHALL record the `sub` in the state directory, and later sign-ins with another `sub` SHALL be refused. The gate SHALL then send the browser to the client's redirect URI with a single-use code valid for 60 seconds, the client's `state` and `iss`. Every refused sign-in SHALL be logged with its reason and without the code, tokens or the email address of a person not in the config.
+`/oauth/authorize` SHALL take only `response_type=code` with a `code_challenge` of method `S256`, a known client, an allowed redirect URI of that client, and a `resource` that is the URL of a bundle; a request with an unknown client or a redirect URI that is not allowed SHALL get an error page and SHALL NOT be redirected, and any other error SHALL be sent to the redirect URI as `error` with the client's `state`. A valid request SHALL get a consent page that names the bundle, the client's own name as text and the scheme and host of the redirect URI, cannot be framed, and posts the request back to `/oauth/authorize` sealed (encrypted and authenticated with a key held only in memory) and valid for 10 minutes; the page SHALL set the browser's binding cookie (`HttpOnly`, `SameSite=Lax`, with `remote.url` on https `Secure` and named with the `__Host-` prefix) and seal its value into the request. The confirmation SHALL be accepted only with that cookie. The gate SHALL then send the browser to the provider of `remote.login`, found by OpenID Connect discovery of its `issuer` (a failed discovery is not tried again for 30 seconds), with a nonce and PKCE of its own and, as state, the sealed sign-in; nothing of a sign-in in progress SHALL be kept by the server. `/oauth/callback` SHALL accept only a sealed sign-in that has not expired, with the browser's binding cookie, and get an error page otherwise. It SHALL exchange the code, verify the ID token (signature, issuer, audience, expiry, nonce, and `azp` when present), and accept only a user of `remote.users` whose `email` equals the token's `email`, ignoring ASCII letter case, with `email_verified` true; a token address with a character outside printable ASCII SHALL be refused. A user with `subject` set SHALL also match the token's `sub`. For a user without it whose address is in a domain of `remote.login.authoritativeDomains`, the first accepted sign-in SHALL record the issuer, address and `sub` in the state directory, and later sign-ins with another `sub` SHALL be refused; the record SHALL be dropped when the user's address or the issuer changes, or the user gets a `subject`. A sign-in of a user without `subject` outside those domains SHALL be refused and logged with the token's `sub`, for the operator to set. The gate SHALL then send the browser to the client's redirect URI with a single-use code valid for 60 seconds, the client's `state` and `iss`. Every refused sign-in SHALL be logged with its reason and without the code, tokens or the email address of a person not in the config.
 
 #### Scenario: Owner signs in
 
@@ -81,6 +86,21 @@ Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, 
 - **WHEN** the provider signs in an address no user has, or the user's address with `email_verified` false
 - **THEN** the client's redirect URI gets `error=access_denied`, no code is issued, and the log names the reason
 
+#### Scenario: Sign-in finished in another browser
+
+- **WHEN** an attacker starts a sign-in and gets a victim to confirm its consent page, or to open the provider's answer, in the victim's browser, which lacks the attacker's binding cookie
+- **THEN** the gate shows an error page and issues no code
+
+#### Scenario: Address the provider does not own
+
+- **WHEN** the user `far` has the address `far@example.org`, no `subject`, and `example.org` is not in `remote.login.authoritativeDomains`
+- **THEN** its sign-in is refused, and the log names the `sub` to set as `remote.users.far.subject`
+
+#### Scenario: Look-alike address
+
+- **WHEN** the provider signs in `owner@example.coK` with the Kelvin sign K (U+212A) for the user `owner@example.com`
+- **THEN** the sign-in is refused
+
 #### Scenario: Subject changes
 
 - **WHEN** `owner` signed in once with the subject `111`, and later a sign-in with the same address carries the subject `222`
@@ -88,7 +108,7 @@ Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, 
 
 ### Requirement: Tokens
 
-`/oauth/token` SHALL exchange a code once, only for the client it was issued to, with the same redirect URI, the verifier of its challenge and, when sent, the same `resource`, and SHALL refuse a code used twice and revoke what its first exchange issued. It SHALL issue an opaque random access token valid for `remote.tokens.accessTTL` (one hour by default) and bound to the bundle of the code, and a refresh token valid for `remote.tokens.refreshTTL` (30 days by default). A refresh SHALL issue a new pair and retire the old refresh token; a retired refresh token used again SHALL revoke the whole grant. Only SHA-256 digests of tokens SHALL be kept, refresh grants, registered clients and recorded subjects in a file of mode `0600` in the state directory, so that they survive a restart, access tokens only in memory. An access token SHALL be accepted only on the route of its bundle, only while its user is in the config and the user's access reaches a server of that bundle.
+`/oauth/token` SHALL exchange a code once, only for the client it was issued to, with the same redirect URI, the verifier of its challenge and, when sent, the same `resource`, and SHALL refuse a code used twice; when its own client uses it twice, what its first exchange issued SHALL be revoked. It SHALL issue an opaque random access token valid for `remote.tokens.accessTTL` (one hour by default) and bound to the bundle of the code, and a refresh token; the grant they belong to SHALL end `remote.tokens.refreshTTL` (30 days by default) after the sign-in, which refreshes do not extend, and no access token SHALL outlive it. A refresh SHALL issue a new pair, retire the old refresh token and end the access tokens issued before; a retired refresh token used again SHALL revoke the whole grant. A user SHALL hold at most 50 grants, the oldest ending first. `/oauth/register` SHALL accept at most 10 registrations at once, then 10 an hour, from one client address (an IPv6 address by its /64, behind `remote.listen.trustedProxies` the forwarded one), and `/oauth/authorize`, `/oauth/callback` and `/oauth/token` SHALL be rate limited per address as well; form and JSON bodies SHALL be read within 10 seconds and 64 KiB. Only SHA-256 digests of tokens SHALL be kept, refresh grants, registered clients and recorded subjects in a file of mode `0600` in the state directory, so that they survive a restart, access tokens only in memory. An access token SHALL be accepted, and a grant refreshed, only on the route of its bundle and only while its user is in the config with the address, the `subject` (when set) and the provider of the sign-in, `remote.url` is unchanged, and the user's access reaches a server of that bundle.
 
 #### Scenario: Refresh rotation
 
@@ -107,5 +127,5 @@ Every redirect URI a client uses SHALL be one of `remote.clients.redirectURIs`, 
 
 #### Scenario: User removed
 
-- **WHEN** a reload removes the user `guest`, or takes from it the access to every server of `home`
+- **WHEN** a reload removes the user `guest`, changes its address, or takes from it the access to every server of `home`
 - **THEN** its access tokens for `home` get 401 at once and its refresh tokens `invalid_grant`

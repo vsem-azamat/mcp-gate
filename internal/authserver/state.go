@@ -23,10 +23,23 @@ const maxStateBytes = 16 << 20
 // state is what survives a restart: registered clients, refresh grants and the subjects
 // recorded at first sign-in. Tokens appear only as SHA-256 digests.
 type state struct {
-	Version  int                `json:"version"`
-	Clients  map[string]*client `json:"clients"`
-	Grants   map[string]*grant  `json:"grants"`
-	Subjects map[string]string  `json:"subjects"` // user → the provider's subject
+	Version  int                       `json:"version"`
+	Clients  map[string]*client        `json:"clients"`
+	Grants   map[string]*grant         `json:"grants"`
+	Subjects map[string]*subjectRecord `json:"subjects"` // user → the account of its first sign-in
+}
+
+// subjectRecord is the account a user signed in with first, valid while the user's address and
+// provider stay the same.
+type subjectRecord struct {
+	Issuer  string `json:"issuer"`
+	Email   string `json:"email"`
+	Subject string `json:"subject"`
+}
+
+// matches reports whether the record is for id's provider and address.
+func (r *subjectRecord) matches(id identity) bool {
+	return r != nil && r.Issuer == id.Issuer && r.Email == id.Email
 }
 
 // client is a dynamically registered client.
@@ -46,11 +59,17 @@ type grant struct {
 	User   string `json:"user"`
 	Client string `json:"client"`
 	Bundle string `json:"bundle"`
+	// Resource is the bundle URL, and Issuer, Email and Subject the account, at sign-in; a
+	// change of any ends the grant.
+	Resource string `json:"resource"`
+	Issuer   string `json:"issuer"`
+	Email    string `json:"email"`
+	Subject  string `json:"subject"`
 	// RefreshHash is the digest of the current refresh token; Retired holds those it replaced,
 	// whose use again revokes the grant.
 	RefreshHash string    `json:"refreshHash"`
 	Retired     []string  `json:"retired,omitempty"`
-	ExpiresAt   time.Time `json:"expiresAt"`
+	ExpiresAt   time.Time `json:"expiresAt"` // the sign-in's end; refreshes do not move it
 	CreatedAt   time.Time `json:"createdAt"`
 	RefreshedAt time.Time `json:"refreshedAt,omitzero"`
 }
@@ -59,7 +78,7 @@ type grant struct {
 const maxRetired = 8
 
 func newState() *state {
-	return &state{Version: stateVersion, Clients: map[string]*client{}, Grants: map[string]*grant{}, Subjects: map[string]string{}}
+	return &state{Version: stateVersion, Clients: map[string]*client{}, Grants: map[string]*grant{}, Subjects: map[string]*subjectRecord{}}
 }
 
 // loadState reads the state file; a missing file is an empty state.
@@ -96,7 +115,7 @@ func loadState(path string) (*state, error) {
 		st.Grants = map[string]*grant{}
 	}
 	if st.Subjects == nil {
-		st.Subjects = map[string]string{}
+		st.Subjects = map[string]*subjectRecord{}
 	}
 	return st, nil
 }
@@ -106,7 +125,7 @@ func (st *state) save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
+	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
@@ -130,7 +149,15 @@ func (st *state) save(path string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// The rename is durable once the directory is synced.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // randomToken returns 32 random bytes, base64url without padding.

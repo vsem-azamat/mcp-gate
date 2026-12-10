@@ -33,6 +33,7 @@ func (g *Gate) buildRemote(sn, prev *snapshot) error {
 	if cfg.Remote == nil || g.authsrv == nil {
 		return nil
 	}
+	sn.remoteIP = remoteOf(config.Listen{BehindProxy: true, TrustedProxies: cfg.Remote.Listen.TrustedProxies})
 	mux := http.NewServeMux()
 	oauth := g.authsrv.Handler()
 	mux.Handle("/.well-known/", oauth)
@@ -157,15 +158,24 @@ func (g *Gate) bundleRoute(sn *snapshot, bundle string, prev *route, again http.
 	rt := newRoute(key, again)
 	rt.mirrors, rt.agg = mirrors, agg
 	r := cfg.Remote
-	rt.handler = g.chainOn([]string{remoteHost(r)}, true, remoteOf(config.Listen{BehindProxy: true, TrustedProxies: r.Listen.TrustedProxies}),
+	rt.handler = g.chainOn([]string{remoteHost(r)}, true, sn.remoteIP,
 		rt, "remote:"+bundle, false, authorize, ready, getServer)
 	return rt, nil
 }
 
 // newAuthServer makes the authorization server of the remote listener, nil without remote.
-func newAuthServer(cfg *config.Config, opts Options) (*authserver.Server, error) {
+func (g *Gate) newAuthServer(cfg *config.Config) (*authserver.Server, error) {
 	if cfg.Remote == nil {
 		return nil, nil
 	}
-	return authserver.New(cfg, authserver.Options{StateDir: opts.StateDir, Logger: opts.Logger})
+	return authserver.New(cfg, authserver.Options{
+		StateDir: g.opts.StateDir, Logger: g.logger,
+		// The client address under the current settings, which a reload may change.
+		ClientIP: func(r *http.Request) string {
+			if sn := g.snap.Load(); sn != nil && sn.remoteIP != nil {
+				return sn.remoteIP(r)
+			}
+			return r.RemoteAddr
+		},
+	})
 }

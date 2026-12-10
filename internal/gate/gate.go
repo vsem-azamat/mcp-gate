@@ -195,7 +195,7 @@ func New(opts Options) (*Gate, error) {
 			g.logger.Warn("escrow.socket is set but the escrow is off: no socket is opened")
 		}
 	}
-	if g.authsrv, err = newAuthServer(cfg, opts); err != nil {
+	if g.authsrv, err = g.newAuthServer(cfg); err != nil {
 		return nil, fmt.Errorf("remote: %w", err)
 	}
 	sn, err := g.build(cfg, nil)

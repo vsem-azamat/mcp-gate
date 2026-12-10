@@ -14,18 +14,25 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/vsem-azamat/mcp-gate/internal/config"
 )
 
 // Lifetimes and bounds of what the server keeps in memory.
 const (
-	codeTTL         = 60 * time.Second
-	pendingTTL      = 10 * time.Minute
-	maxPending      = 1000
-	maxClients      = 1000
-	unusedClientTTL = 24 * time.Hour      // a client registered but never used to sign in
-	idleClientTTL   = 30 * 24 * time.Hour // a client whose last sign-in or refresh is this old
-	maxFormBytes    = 64 << 10
+	codeTTL          = 60 * time.Second
+	pendingTTL       = 10 * time.Minute // from the authorization request to the provider's answer
+	bindingTTL       = 24 * time.Hour   // the browser's binding cookie
+	maxClients       = 1000             // clients that signed someone in, kept in the state file
+	maxFreshClients  = 1000             // clients registered but not yet used, kept in memory
+	freshClientGrace = 15 * time.Minute // a fresh client is not evicted before this age
+	unusedClientTTL  = 24 * time.Hour   // a client registered but never used to sign in
+	idleClientTTL    = 30 * 24 * time.Hour
+	maxGrantsPerUser = 50
+	maxFormBytes     = 64 << 10
+	formReadTimeout  = 10 * time.Second
+	discoveryRetry   = 30 * time.Second // a failed discovery of the provider is not retried sooner
 )
 
 // Paths of the endpoints.
@@ -49,28 +56,37 @@ type Options struct {
 	HTTPClient *http.Client
 	// Now is the clock; nil for time.Now.
 	Now func() time.Time
+	// ClientIP returns the address of a request's client, for rate limits and the log; nil
+	// for the connection's address.
+	ClientIP func(*http.Request) string
 }
 
 // Server is the authorization server. Its methods are safe for concurrent use.
 type Server struct {
-	logger *slog.Logger
-	http   *http.Client
-	now    func() time.Time
-	path   string
+	logger   *slog.Logger
+	http     *http.Client
+	now      func() time.Time
+	path     string
+	seal     *sealer
+	clientIP func(*http.Request) string
+	limits   *limiter
+	logLimit *rate.Limiter // warnings caused by unauthenticated requests
+	cimd     *cimdCache
 
-	mu      sync.Mutex
-	cfg     *config.Config
-	st      *state
-	access  map[string]*accessToken // by digest
-	codes   map[string]*code        // by digest
-	pending map[string]*pending     // by our state parameter
-	refresh map[string]string       // refresh digest (current or retired) → grant ID
-	login   *login                  // the provider, discovered on first use
+	mu       sync.Mutex
+	cfg      *config.Config
+	st       *state
+	fresh    map[string]*client      // registered, not yet used to sign in; memory only
+	access   map[string]*accessToken // by digest
+	codes    map[string]*code        // by digest
+	refresh  map[string]string       // refresh digest (current or retired) → grant ID
+	login    *login                  // the provider, discovered on first use
+	loginErr error                   // the last failed discovery, until loginRetry
+	retryAt  time.Time
 }
 
 type accessToken struct {
 	grant   string
-	user    string
 	bundle  string
 	expires time.Time
 }
@@ -91,9 +107,14 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.ClientIP == nil {
+		opts.ClientIP = func(r *http.Request) string { return r.RemoteAddr }
+	}
 	s := &Server{
 		logger: opts.Logger.With("component", "remote"), http: opts.HTTPClient, now: opts.Now, path: path,
-		cfg: cfg, st: st, access: map[string]*accessToken{}, codes: map[string]*code{}, pending: map[string]*pending{}, refresh: map[string]string{},
+		seal: newSealer(), clientIP: opts.ClientIP, limits: newLimiter(opts.Now), logLimit: rate.NewLimiter(rate.Every(time.Second), 20),
+		cimd: newCIMDCache(),
+		cfg:  cfg, st: st, fresh: map[string]*client{}, access: map[string]*accessToken{}, codes: map[string]*code{}, refresh: map[string]string{},
 	}
 	for id, g := range st.Grants {
 		s.refresh[g.RefreshHash] = id
@@ -118,12 +139,7 @@ func (s *Server) Reconfigure(cfg *config.Config) {
 	old := s.cfg.Remote
 	s.cfg = cfg
 	if loginChanged(old.Login, cfg.Remote.Login) || old.URL != cfg.Remote.URL {
-		s.login = nil
-	}
-	for user := range s.st.Subjects {
-		if cfg.Remote.Users[user] == nil {
-			delete(s.st.Subjects, user)
-		}
+		s.login, s.loginErr = nil, nil
 	}
 	if s.sweepLocked() {
 		s.saveLocked()
@@ -140,13 +156,14 @@ func (s *Server) Authenticate(header, bundle string) (user string, present, ok b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.access[digest(tok)]
-	if a == nil || !s.now().Before(a.expires) || a.bundle != bundle || s.st.Grants[a.grant] == nil {
+	if a == nil || !s.now().Before(a.expires) || a.bundle != bundle {
 		return "", true, false
 	}
-	if len(s.cfg.RemoteReach(a.user, bundle)) == 0 {
+	g := s.st.Grants[a.grant]
+	if g == nil || !s.grantValidLocked(g) {
 		return "", true, false
 	}
-	return a.user, true, true
+	return g.User, true, true
 }
 
 // bearer returns the token of a "Bearer <token>" header, the scheme in any case.
@@ -195,8 +212,15 @@ func (s *Server) sweepLocked() bool {
 	now := s.now()
 	changed := false
 	for id, g := range s.st.Grants {
-		if !now.Before(g.ExpiresAt) || len(s.cfg.RemoteReach(g.User, g.Bundle)) == 0 {
+		if !s.grantValidLocked(g) {
 			s.dropGrantLocked(id)
+			changed = true
+		}
+	}
+	for user, rec := range s.st.Subjects {
+		u := s.cfg.Remote.Users[user]
+		if u == nil || u.Subject != "" || !rec.matches(identity{Issuer: s.cfg.Remote.Login.Issuer, Email: strings.ToLower(u.Email)}) {
+			delete(s.st.Subjects, user)
 			changed = true
 		}
 	}
@@ -210,9 +234,9 @@ func (s *Server) sweepLocked() bool {
 			delete(s.codes, h)
 		}
 	}
-	for k, p := range s.pending {
-		if !now.Before(p.expires) {
-			delete(s.pending, k)
+	for id, c := range s.fresh {
+		if now.Sub(c.CreatedAt) > unusedClientTTL {
+			delete(s.fresh, id)
 		}
 	}
 	inUse := map[string]bool{}
@@ -231,6 +255,23 @@ func (s *Server) sweepLocked() bool {
 		}
 	}
 	return changed
+}
+
+// grantValidLocked reports whether a grant still holds: not expired, for the current URL, its
+// user still in the config with the address, account and provider it signed in with, and still
+// reaching a server of the bundle.
+func (s *Server) grantValidLocked(g *grant) bool {
+	rm := s.cfg.Remote
+	u := rm.Users[g.User]
+	switch {
+	case u == nil, !s.now().Before(g.ExpiresAt), g.Resource != rm.URL+"/"+g.Bundle+"/mcp",
+		g.Issuer != rm.Login.Issuer, g.Email != strings.ToLower(u.Email), u.Subject != "" && u.Subject != g.Subject:
+		return false
+	}
+	if rec := s.st.Subjects[g.User]; u.Subject == "" && rec != nil && rec.Subject != g.Subject {
+		return false
+	}
+	return len(s.cfg.RemoteReach(g.User, g.Bundle)) > 0
 }
 
 // dropGrantLocked ends a grant and its access tokens.

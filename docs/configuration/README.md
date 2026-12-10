@@ -163,6 +163,7 @@ remote:
   listen: {addr: 127.0.0.1:9091}            # the proxy's upstream; trustedProxies as in listen
   login:
     issuer: https://accounts.google.com     # any OpenID Connect provider
+    authoritativeDomains: [gmail.com]       # addresses the provider owns
     clientID: "${LOGIN_CLIENT_ID}"
     clientSecret: "${LOGIN_CLIENT_SECRET}"  # redirect URI to register there: <url>/oauth/callback
   clients:
@@ -185,21 +186,22 @@ policies:
 | --- | --- | --- |
 | `remote.url` | required | Public base URL, https without a path; the OAuth issuer, the base of `/<bundle>/mcp`, and the only Host the listener answers |
 | `remote.listen.addr` | required | `host:port` of the remote listener; not `listen.addr` or `metrics.addr` |
-| `remote.listen.trustedProxies` | `127.0.0.1/32 ::1/128` | Proxies whose `X-Forwarded-For` the request log believes |
+| `remote.listen.trustedProxies` | `127.0.0.1/32 ::1/128` | Proxies whose `X-Forwarded-For` is believed for the rate limits and the log |
 | `remote.login.issuer` | required | Issuer URL of the OpenID Connect provider, found by discovery |
 | `remote.login.clientID`, `clientSecret` | required, none | The client the provider registered for the gate; its redirect URI is `<remote.url>/oauth/callback` |
 | `remote.login.scopes` | `openid email` | Scopes asked of the provider; must include `openid` |
+| `remote.login.authoritativeDomains` | none | Email domains whose addresses are the provider's own accounts (`gmail.com` at Google). A user there without `subject` is bound to the account of its first sign-in; a user elsewhere needs `subject`, since a provider can vouch for an address a former owner still has |
 | `remote.clients.redirectURIs` | required | The only redirect URIs a client may use, compared exactly |
 | `remote.clients.metadataDocumentHosts` | none | Hosts whose https URLs are read as client ID metadata documents; none turns them off |
 | `remote.clients.dynamicRegistration` | `true` | Serve `/oauth/register` |
 | `remote.tokens.accessTTL` | `1h` | Lifetime of an access token, at most `24h` |
-| `remote.tokens.refreshTTL` | `720h` | Lifetime of a refresh token; each refresh issues a new one |
+| `remote.tokens.refreshTTL` | `720h` | How long a sign-in lasts; refreshes rotate the refresh token but do not extend it, so the person signs in again after this |
 | `remote.bundles.<bundle>.servers` | required | Servers served together at `/<bundle>/mcp`, tools named `<server>__<name>`; a bundle cannot have a server's name, and its servers follow the aggregate endpoint's naming rules and are not public |
-| `remote.users.<user>.email` | required | The address the provider must report as verified; compared without letter case |
-| `remote.users.<user>.subject` | recorded | The provider's ID of the account; without it the first sign-in records it in the state directory and later sign-ins must match |
+| `remote.users.<user>.email` | required | The address the provider must report as verified; ASCII, compared without letter case |
+| `remote.users.<user>.subject` | recorded | The provider's ID of the account. Without it, a user in an authoritative domain is bound to the account of its first sign-in; any other user is refused, and the log names the `sub` to set here |
 | `remote.users.<user>.access` | required | Bundles and servers the user may reach; on a bundle the user reaches its servers that are also in this list |
 
-A user name may not be a token name, and `policies.<user>` narrows what the user sees as a token policy does. Changes to `remote` apply on reload, except turning it on or off and `remote.listen.addr`, which need a restart; a user removed, or no longer reaching a bundle, loses its tokens at once. Refresh grants, registered clients and recorded subjects survive a restart in `remote/state.json` under the state directory; access tokens do not.
+A user name may not be a token name, and `policies.<user>` narrows what the user sees as a token policy does. Changes to `remote` apply on reload, except turning it on or off and `remote.listen.addr`, which need a restart; a user removed, given another address or `subject`, or no longer reaching a bundle loses its tokens at once, and so does everyone when `remote.url` or the issuer changes. Refresh grants, registered clients and recorded subjects survive a restart in `remote/state.json` under the state directory; access tokens do not.
 
 ## Values
 

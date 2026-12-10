@@ -60,6 +60,11 @@ type RemoteLogin struct {
 	ClientID     string   `yaml:"clientID"`
 	ClientSecret string   `yaml:"clientSecret,omitempty"`
 	Scopes       []string `yaml:"scopes,omitempty"`
+	// AuthoritativeDomains are the email domains whose addresses belong to the provider's own
+	// accounts, such as gmail.com at Google: there a verified address is the account's, so a
+	// user without subject is bound to the account of its first sign-in. A user elsewhere needs
+	// subject, since the provider may vouch for an address a former owner still has.
+	AuthoritativeDomains []string `yaml:"authoritativeDomains,omitempty"`
 }
 
 // RemoteClients restricts the OAuth clients.
@@ -93,6 +98,33 @@ type RemoteUser struct {
 	Subject string `yaml:"subject,omitempty"`
 	// Access names the bundles and servers the user may reach.
 	Access []string `yaml:"access"`
+}
+
+// NormalEmail returns an address in the form users are matched by: ASCII only, lower case. An
+// address with other characters is refused, since case folding beyond ASCII would match
+// look-alike letters.
+func NormalEmail(addr string) (string, bool) {
+	if addr == "" || strings.ContainsFunc(addr, func(r rune) bool { return r > 0x7e || r <= ' ' }) {
+		return "", false
+	}
+	return strings.ToLower(addr), true
+}
+
+// RemoteUserByEmail returns the user whose address is email, in NormalEmail form; "" for none.
+func (r *Remote) RemoteUserByEmail(email string) string {
+	for name, u := range r.Users {
+		if u != nil && strings.ToLower(u.Email) == email {
+			return name
+		}
+	}
+	return ""
+}
+
+// AuthoritativeEmail reports whether an address, in NormalEmail form, is in one of
+// login.authoritativeDomains.
+func (r *Remote) AuthoritativeEmail(email string) bool {
+	_, domain, ok := strings.Cut(email, "@")
+	return ok && slices.Contains(r.Login.AuthoritativeDomains, domain)
 }
 
 // RemoteBundles returns the bundle names, sorted; nil when remote is off.
@@ -207,6 +239,11 @@ func (c *Config) validateRemote(add func(path, format string, args ...any)) {
 	if r.Login.Scopes != nil && !slices.Contains(r.Login.Scopes, "openid") {
 		add("remote.login.scopes", "must include openid")
 	}
+	for i, d := range r.Login.AuthoritativeDomains {
+		if d == "" || d != strings.ToLower(d) || strings.ContainsAny(d, "@/: ") || strings.ContainsFunc(d, func(r rune) bool { return r > 0x7e }) {
+			add(fmt.Sprintf("remote.login.authoritativeDomains[%d]", i), "must be a lower-case ASCII domain name, such as gmail.com")
+		}
+	}
 	c.validateRemoteClients(add)
 	if t := r.Tokens.AccessTTL; t != nil && (t.D() <= 0 || t.D() > MaxRemoteAccessTTL) {
 		add("remote.tokens.accessTTL", "must be positive and at most %s", FormatDuration(MaxRemoteAccessTTL))
@@ -311,6 +348,8 @@ func (c *Config) validateRemoteUsers(add func(path, format string, args ...any))
 		// Addresses and subjects are values, so the messages do not quote them.
 		if a, err := mail.ParseAddress(u.Email); err != nil || a.Address != u.Email || a.Name != "" {
 			add(path+".email", "must be a plain email address, such as person@example.com")
+		} else if _, ok := NormalEmail(u.Email); !ok {
+			add(path+".email", "must be ASCII; addresses are compared without letter case only in ASCII")
 		} else if other, ok := emails[strings.ToLower(u.Email)]; ok {
 			add(path+".email", "is also the address of the user %s", other)
 		} else {

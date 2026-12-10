@@ -13,18 +13,28 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+
+	"github.com/vsem-azamat/mcp-gate/internal/config"
 )
 
-// pending is a sign-in between /oauth/authorize and /oauth/callback.
-type pending struct {
-	client      string
-	redirectURI string
-	clientState string
-	challenge   string
-	bundle      string
-	nonce       string
-	verifier    string // our PKCE verifier toward the provider
-	expires     time.Time
+// request is an authorization request the person has yet to confirm, sealed into the consent
+// form; signin is one on its way through the provider, sealed into the state sent there. Neither
+// is kept by the server, so sign-ins in progress cost it nothing; the cookie named by binding
+// ties both to the browser that asked.
+type request struct {
+	Client      string    `json:"c"`
+	RedirectURI string    `json:"r"`
+	ClientState string    `json:"s,omitempty"`
+	Challenge   string    `json:"p"`
+	Bundle      string    `json:"b"`
+	Binding     string    `json:"k"`
+	Expires     time.Time `json:"e"`
+}
+
+type signin struct {
+	request
+	Nonce    string `json:"n"`
+	Verifier string `json:"v"` // our PKCE verifier toward the provider
 }
 
 // code is an authorization code waiting to be exchanged.
@@ -33,7 +43,7 @@ type code struct {
 	redirectURI string
 	challenge   string
 	bundle      string
-	user        string
+	id          identity
 	expires     time.Time
 	// grant is set once the code was exchanged; a second exchange revokes it.
 	grant string
@@ -53,11 +63,20 @@ func (s *Server) provider(ctx context.Context) (*login, error) {
 		s.mu.Unlock()
 		return l, nil
 	}
+	if s.loginErr != nil && s.now().Before(s.retryAt) {
+		err := s.loginErr
+		s.mu.Unlock()
+		return nil, err
+	}
 	r := *s.cfg.Remote
 	s.mu.Unlock()
 	p, err := oidc.NewProvider(oidc.ClientContext(ctx, s.http), r.Login.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("discovery of the login provider failed: %w", err)
+		err = fmt.Errorf("discovery of the login provider failed: %w", err)
+		s.mu.Lock()
+		s.loginErr, s.retryAt = err, s.now().Add(discoveryRetry)
+		s.mu.Unlock()
+		return nil, err
 	}
 	l := &login{
 		oauth: &oauth2.Config{
@@ -105,8 +124,13 @@ func redirect(w http.ResponseWriter, r *http.Request, target string, q url.Value
 	http.Redirect(w, r, u.String(), http.StatusFound) //nolint:gosec // G710: target is a redirect URI of remote.clients.redirectURIs, checked by the caller
 }
 
-// authorize handles GET /oauth/authorize.
+// authorize handles GET /oauth/authorize: it checks the request and asks the person to confirm
+// it. Nothing is stored; the request is sealed into the consent form.
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
+	if !s.allow(r, limitAuthorize) {
+		http.Error(w, "Too many requests.", http.StatusTooManyRequests)
+		return
+	}
 	q := r.URL.Query()
 	for _, k := range []string{"client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "resource", "state"} {
 		if len(q[k]) > 1 {
@@ -115,17 +139,17 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	clientID, redirectURI := q.Get("client_id"), q.Get("redirect_uri")
-	uris, err := s.clientRedirectURIs(r.Context(), clientID)
+	info, err := s.clientInfo(r.Context(), clientID)
 	if err != nil {
-		s.logger.Warn("authorization refused: unknown client", "reason", err.Error())
+		s.warn("authorization refused: unknown client", "reason", err.Error())
 		errorPage(w, "Unknown client.")
 		return
 	}
-	if redirectURI == "" && len(uris) == 1 {
-		redirectURI = uris[0]
+	if redirectURI == "" && len(info.RedirectURIs) == 1 {
+		redirectURI = info.RedirectURIs[0]
 	}
-	if !slices.Contains(uris, redirectURI) || !s.allowedRedirect(redirectURI) {
-		s.logger.Warn("authorization refused: redirect URI not allowed")
+	if !slices.Contains(info.RedirectURIs, redirectURI) || !s.allowedRedirect(redirectURI) {
+		s.warn("authorization refused: redirect URI not allowed")
 		errorPage(w, "The redirect URI is not allowed.")
 		return
 	}
@@ -149,29 +173,51 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		s.redirectError(w, r, redirectURI, clientState, "invalid_target")
 		return
 	}
+	req := request{
+		Client: clientID, RedirectURI: redirectURI, ClientState: clientState, Challenge: q.Get("code_challenge"),
+		Bundle: bundle, Binding: s.browserBinding(w, r), Expires: s.now().Add(pendingTTL),
+	}
+	ru, _ := url.Parse(redirectURI) // an allowed redirect URI, valid by config validation
+	iu, _ := url.Parse(s.issuer())
+	writeConsent(w, consentData{
+		Host: iu.Host, Bundle: bundle, Name: info.Name, RedirectHost: ru.Scheme + "://" + ru.Host,
+		Action: PathAuthorize, Request: s.seal.seal(sealConsent, req),
+	})
+}
+
+// consent handles POST /oauth/authorize, the confirmation of the consent page: it sends the
+// browser to the provider. The binding cookie must come with it, which a form posted from
+// another site does not carry (SameSite=Lax).
+func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
+	if !s.allow(r, limitAuthorize) {
+		http.Error(w, "Too many requests.", http.StatusTooManyRequests)
+		return
+	}
+	if !readForm(w, r) {
+		errorPage(w, "Bad request.")
+		return
+	}
+	var req request
+	sealed := r.PostForm.Get("request")
+	if len(sealed) > maxSealedBytes || s.seal.open(sealConsent, sealed, &req) != nil || !s.now().Before(req.Expires) {
+		errorPage(w, "This sign-in has expired or is unknown. Start again from your application.")
+		return
+	}
+	if !s.boundTo(r, req.Binding) {
+		s.warn("authorization refused: the confirmation came without the browser's cookie")
+		errorPage(w, "This sign-in was started in another browser. Start again from your application.")
+		return
+	}
 	l, err := s.provider(r.Context())
 	if err != nil {
-		s.logger.Error("sign-in impossible", "error", err.Error())
-		s.redirectError(w, r, redirectURI, clientState, "temporarily_unavailable")
+		s.warn("sign-in impossible", "error", err.Error())
+		s.redirectError(w, r, req.RedirectURI, req.ClientState, "temporarily_unavailable")
 		return
 	}
-	p := &pending{
-		client: clientID, redirectURI: redirectURI, clientState: clientState, challenge: q.Get("code_challenge"),
-		bundle: bundle, nonce: randomToken(), verifier: oauth2.GenerateVerifier(), expires: s.now().Add(pendingTTL),
-	}
-	ours := randomToken()
-	s.mu.Lock()
-	s.sweepLocked()
-	if len(s.pending) >= maxPending {
-		s.mu.Unlock()
-		s.logger.Warn("authorization refused: too many sign-ins in progress")
-		s.redirectError(w, r, redirectURI, clientState, "temporarily_unavailable")
-		return
-	}
-	s.pending[ours] = p
-	s.mu.Unlock()
+	si := signin{request: req, Nonce: randomToken(), Verifier: oauth2.GenerateVerifier()}
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, l.oauth.AuthCodeURL(ours, oidc.Nonce(p.nonce), oauth2.S256ChallengeOption(p.verifier)), http.StatusFound)
+	target := l.oauth.AuthCodeURL(s.seal.seal(sealSignin, si), oidc.Nonce(si.Nonce), oauth2.S256ChallengeOption(si.Verifier))
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 // validChallenge accepts a base64url S256 code challenge.
@@ -186,8 +232,9 @@ func validChallenge(c string) bool {
 
 // idClaims are the claims of the ID token the gate reads.
 type idClaims struct {
-	Email         string     `json:"email"`
-	EmailVerified stringBool `json:"email_verified"`
+	Email           string     `json:"email"`
+	AuthorizedParty string     `json:"azp"`
+	EmailVerified   stringBool `json:"email_verified"`
 }
 
 // stringBool reads a boolean claim that some providers send as a string.
@@ -212,105 +259,136 @@ func (b *stringBool) UnmarshalJSON(data []byte) error {
 // callback handles GET /oauth/callback, where the provider sends the browser back.
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	var p signin
 	ours := q.Get("state")
-	s.mu.Lock()
-	p := s.pending[ours]
-	delete(s.pending, ours)
-	s.mu.Unlock()
-	if ours == "" || p == nil || !s.now().Before(p.expires) {
-		errorPage(w, "This sign-in has expired or is unknown. Start again from your client.")
+	if len(ours) > maxSealedBytes || s.seal.open(sealSignin, ours, &p) != nil || !s.now().Before(p.Expires) {
+		errorPage(w, "This sign-in has expired or is unknown. Start again from your application.")
+		return
+	}
+	if !s.boundTo(r, p.Binding) {
+		// Another browser's sign-in: a provider code planted in this one, or this one's state
+		// carried to another.
+		s.warn("sign-in refused: the provider's answer came without the browser's cookie")
+		errorPage(w, "This sign-in was started in another browser. Start again from your application.")
+		return
+	}
+	if !s.allow(r, limitAuthorize) {
+		http.Error(w, "Too many requests.", http.StatusTooManyRequests)
 		return
 	}
 	if q.Get("error") != "" {
 		s.logger.Info("sign-in refused by the provider")
-		s.redirectError(w, r, p.redirectURI, p.clientState, "access_denied")
+		s.redirectError(w, r, p.RedirectURI, p.ClientState, "access_denied")
 		return
 	}
-	user, reason, err := s.identify(r.Context(), p, q.Get("code"))
+	id, reason, err := s.identify(r.Context(), &p, q.Get("code"))
 	if err != nil {
 		s.logger.Error("sign-in failed", "error", err.Error())
-		s.redirectError(w, r, p.redirectURI, p.clientState, "server_error")
+		s.redirectError(w, r, p.RedirectURI, p.ClientState, "server_error")
 		return
 	}
 	if reason != "" {
-		s.logger.Warn("sign-in refused", "reason", reason, "bundle", p.bundle)
-		s.redirectError(w, r, p.redirectURI, p.clientState, "access_denied")
+		s.logger.Warn("sign-in refused", "reason", reason, "bundle", p.Bundle)
+		s.redirectError(w, r, p.RedirectURI, p.ClientState, "access_denied")
 		return
 	}
 	c := randomToken()
 	s.mu.Lock()
-	s.codes[digest(c)] = &code{client: p.client, redirectURI: p.redirectURI, challenge: p.challenge, bundle: p.bundle, user: user, expires: s.now().Add(codeTTL)}
+	s.codes[digest(c)] = &code{client: p.Client, redirectURI: p.RedirectURI, challenge: p.Challenge, bundle: p.Bundle, id: id, expires: s.now().Add(codeTTL)}
 	s.mu.Unlock()
-	s.logger.Info("signed in", "user", user, "bundle", p.bundle)
+	s.logger.Info("signed in", "user", id.User, "bundle", p.Bundle)
 	q2 := url.Values{"code": {c}, "iss": {s.issuer()}}
-	if p.clientState != "" {
-		q2.Set("state", p.clientState)
+	if p.ClientState != "" {
+		q2.Set("state", p.ClientState)
 	}
-	redirect(w, r, p.redirectURI, q2)
+	redirect(w, r, p.RedirectURI, q2)
+}
+
+// identity is who a sign-in proved to be: a user of the config, and the provider's account,
+// which a grant keeps so that a change of the user's address or account ends it.
+type identity struct {
+	User    string
+	Issuer  string
+	Email   string // lower case
+	Subject string
 }
 
 // identify exchanges the provider's code and finds the user of the config it signs in. A
 // refusal has a reason and no error; an error means the provider could not be used. The
 // reasons never hold the address of a person who is not in the config.
-func (s *Server) identify(ctx context.Context, p *pending, providerCode string) (user, reason string, err error) {
+func (s *Server) identify(ctx context.Context, p *signin, providerCode string) (identity, string, error) {
+	var none identity
 	if providerCode == "" {
-		return "", "the provider sent no code", nil
+		return none, "the provider sent no code", nil
 	}
 	l, err := s.provider(ctx)
 	if err != nil {
-		return "", "", err
+		return none, "", err
 	}
 	ctx = oidc.ClientContext(ctx, s.http)
-	tok, err := l.oauth.Exchange(ctx, providerCode, oauth2.VerifierOption(p.verifier))
+	tok, err := l.oauth.Exchange(ctx, providerCode, oauth2.VerifierOption(p.Verifier))
 	if err != nil {
-		return "", "", errors.New("the provider refused the code exchange")
+		return none, "", errors.New("the provider refused the code exchange")
 	}
 	raw, _ := tok.Extra("id_token").(string)
 	if raw == "" {
-		return "", "", errors.New("the provider returned no ID token")
+		return none, "", errors.New("the provider returned no ID token")
 	}
 	idt, err := l.verifier.Verify(ctx, raw)
 	if err != nil {
-		return "", "the ID token did not verify", nil
+		return none, "the ID token did not verify", nil
 	}
-	if idt.Nonce != p.nonce {
-		return "", "the ID token has another nonce", nil
+	if idt.Nonce != p.Nonce {
+		return none, "the ID token has another nonce", nil
 	}
 	var cl idClaims
 	if err := idt.Claims(&cl); err != nil {
-		return "", "the ID token claims cannot be read", nil
+		return none, "the ID token claims cannot be read", nil
+	}
+	if cl.AuthorizedParty != "" && cl.AuthorizedParty != l.oauth.ClientID {
+		return none, "the ID token was issued to another client", nil
 	}
 	if idt.Subject == "" {
-		return "", "the ID token has no subject", nil
+		return none, "the ID token has no subject", nil
 	}
 	if !cl.EmailVerified {
-		return "", "the email address is not verified", nil
+		return none, "the email address is not verified", nil
+	}
+	email, ok := config.NormalEmail(cl.Email)
+	if !ok {
+		return none, "the address is not a plain ASCII address", nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	name := ""
-	for n, u := range s.cfg.Remote.Users {
-		if u != nil && strings.EqualFold(u.Email, cl.Email) {
-			name = n
-		}
-	}
+	rm := s.cfg.Remote
+	name := rm.RemoteUserByEmail(email)
 	if name == "" {
-		return "", "the address is not a user's", nil
+		return none, "the address is not a user's", nil
 	}
-	u := s.cfg.Remote.Users[name]
-	switch want := u.Subject; {
-	case want != "" && want != idt.Subject:
-		return "", "the account is not the one in the config for user " + name, nil
-	case want == "":
-		if got, ok := s.st.Subjects[name]; ok && got != idt.Subject {
-			return "", "the account differs from the one recorded at the first sign-in of user " + name, nil
-		} else if !ok {
-			s.st.Subjects[name] = idt.Subject
-			s.saveLocked()
+	u := rm.Users[name]
+	id := identity{User: name, Issuer: rm.Login.Issuer, Email: email, Subject: idt.Subject}
+	switch rec := s.st.Subjects[name]; {
+	case u.Subject != "":
+		if u.Subject != idt.Subject {
+			return none, "the account is not the one in the config for user " + name, nil
 		}
+	case rec != nil && rec.matches(id):
+		if rec.Subject != idt.Subject {
+			return none, "the account differs from the one recorded at the first sign-in of user " + name, nil
+		}
+	case rm.AuthoritativeEmail(email):
+		s.st.Subjects[name] = &subjectRecord{Issuer: id.Issuer, Email: email, Subject: idt.Subject}
+		s.saveLocked()
+		s.logger.Info("recorded the account of the first sign-in", "user", name)
+	default:
+		// The provider may vouch for an address it does not own (a former owner's account),
+		// so the first account to sign in is not trusted: the operator pins the subject.
+		s.logger.Warn("sign-in refused: the user has no subject and the provider does not own the address; "+
+			"if this sign-in was the user's, set remote.users."+name+".subject to the subject logged here", "user", name, "subject", idt.Subject)
+		return none, "user " + name + " needs a subject in the config", nil
 	}
-	if len(s.cfg.RemoteReach(name, p.bundle)) == 0 {
-		return "", "user " + name + " reaches no server of the bundle", nil
+	if len(s.cfg.RemoteReach(name, p.Bundle)) == 0 {
+		return none, "user " + name + " reaches no server of the bundle", nil
 	}
-	return name, "", nil
+	return id, "", nil
 }

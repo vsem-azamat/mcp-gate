@@ -12,6 +12,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+PathOpenIDMetadata, s.serverMetadata)
 	mux.HandleFunc("GET "+PathResourceMetadata+"/{bundle}/mcp", s.resourceMetadata)
 	mux.HandleFunc("GET "+PathAuthorize, s.authorize)
+	mux.HandleFunc("POST "+PathAuthorize, s.consent)
 	mux.HandleFunc("GET "+PathCallback, s.callback)
 	mux.HandleFunc("POST "+PathToken, s.token)
 	mux.HandleFunc("POST "+PathRegister, func(w http.ResponseWriter, r *http.Request) {

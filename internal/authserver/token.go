@@ -3,7 +3,6 @@ package authserver
 import (
 	"crypto/sha256"
 	"encoding/base64"
-	"mime"
 	"net/http"
 	"slices"
 	"time"
@@ -21,21 +20,14 @@ func tokenError(w http.ResponseWriter, code string) {
 
 // token handles POST /oauth/token.
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/x-www-form-urlencoded" {
-		tokenError(w, "invalid_request")
+	if !s.allow(r, limitToken) {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down"})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
-	if err := r.ParseForm(); err != nil {
+	if !readForm(w, r) {
 		tokenError(w, "invalid_request")
 		return
-	}
-	for k, v := range r.PostForm {
-		if len(v) > 1 {
-			_ = k
-			tokenError(w, "invalid_request")
-			return
-		}
 	}
 	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
@@ -64,8 +56,13 @@ func (s *Server) exchangeCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.used {
-		// A code used twice may have been stolen: what its first use issued ends.
-		s.logger.Warn("authorization code used twice; its grant is revoked", "user", c.user)
+		// A code its client uses twice may have been stolen: what its first use issued ends.
+		// Another client's replay does not: it holds the code but not the client.
+		if c.client != clientID {
+			tokenError(w, "invalid_grant")
+			return
+		}
+		s.logger.Warn("authorization code used twice; its grant is revoked", "user", c.id.User)
 		s.dropGrantLocked(c.grant)
 		delete(s.codes, h)
 		s.saveLocked()
@@ -81,21 +78,34 @@ func (s *Server) exchangeCode(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_target")
 		return
 	}
-	if len(s.cfg.RemoteReach(c.user, c.bundle)) == 0 {
+	now := s.now()
+	id := randomToken()
+	refresh := randomToken()
+	g := &grant{
+		User: c.id.User, Client: clientID, Bundle: c.bundle, Resource: s.cfg.Remote.URL + "/" + c.bundle + "/mcp",
+		Issuer: c.id.Issuer, Email: c.id.Email, Subject: c.id.Subject,
+		RefreshHash: digest(refresh), ExpiresAt: now.Add(s.cfg.Remote.RemoteRefreshTTL()), CreatedAt: now,
+	}
+	if !s.grantValidLocked(g) {
 		tokenError(w, "invalid_grant")
 		return
 	}
 	c.used = true
-	now := s.now()
-	id := randomToken()
-	refresh := randomToken()
-	g := &grant{User: c.user, Client: clientID, Bundle: c.bundle, RefreshHash: digest(refresh), ExpiresAt: now.Add(s.cfg.Remote.RemoteRefreshTTL()), CreatedAt: now}
-	s.st.Grants[id] = g
-	s.refresh[g.RefreshHash] = id
-	c.grant = id
+	if cl := s.fresh[clientID]; cl != nil {
+		// The client signed someone in: it is kept from now on.
+		delete(s.fresh, clientID)
+		if len(s.st.Clients) >= maxClients {
+			s.evictClientLocked()
+		}
+		s.st.Clients[clientID] = cl
+	}
 	if cl := s.st.Clients[clientID]; cl != nil {
 		cl.UsedAt = now
 	}
+	s.st.Grants[id] = g
+	s.refresh[g.RefreshHash] = id
+	c.grant = id
+	s.capGrantsLocked(g.User)
 	s.saveLocked()
 	s.issueLocked(w, id, g, refresh)
 }
@@ -143,7 +153,12 @@ func (s *Server) refreshGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	g.RefreshHash = digest(refresh)
 	g.RefreshedAt = now
-	g.ExpiresAt = now.Add(s.cfg.Remote.RemoteRefreshTTL())
+	// The access tokens issued before end with the refresh token that came with them.
+	for h, a := range s.access {
+		if a.grant == id {
+			delete(s.access, h)
+		}
+	}
 	s.refresh[g.RefreshHash] = id
 	if cl := s.st.Clients[clientID]; cl != nil {
 		cl.UsedAt = now
@@ -152,13 +167,34 @@ func (s *Server) refreshGrant(w http.ResponseWriter, r *http.Request) {
 	s.issueLocked(w, id, g, refresh)
 }
 
+// capGrantsLocked ends the oldest grants of a user past maxGrantsPerUser.
+func (s *Server) capGrantsLocked(user string) {
+	var ids []string
+	for id, g := range s.st.Grants {
+		if g.User == user {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) <= maxGrantsPerUser {
+		return
+	}
+	slices.SortFunc(ids, func(a, b string) int { return s.st.Grants[a].CreatedAt.Compare(s.st.Grants[b].CreatedAt) })
+	for _, id := range ids[:len(ids)-maxGrantsPerUser] {
+		s.dropGrantLocked(id)
+	}
+}
+
 // issueLocked makes an access token for a grant and answers with it and the refresh token.
 func (s *Server) issueLocked(w http.ResponseWriter, id string, g *grant, refresh string) {
 	ttl := s.cfg.Remote.RemoteAccessTTL()
 	tok := randomToken()
-	s.access[digest(tok)] = &accessToken{grant: id, user: g.User, bundle: g.Bundle, expires: s.now().Add(ttl)}
+	exp := s.now().Add(ttl)
+	if exp.After(g.ExpiresAt) {
+		exp = g.ExpiresAt
+	}
+	s.access[digest(tok)] = &accessToken{grant: id, bundle: g.Bundle, expires: exp}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": tok, "token_type": "Bearer", "expires_in": int(ttl / time.Second), "refresh_token": refresh,
+		"access_token": tok, "token_type": "Bearer", "expires_in": int(exp.Sub(s.now()) / time.Second), "refresh_token": refresh,
 	})
 }
 

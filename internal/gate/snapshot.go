@@ -42,6 +42,9 @@ type snapshot struct {
 	mux     *http.ServeMux
 	// remoteMux serves the remote listener; nil without remote.
 	remoteMux http.Handler
+	// remoteIP is the client address of a request of the remote listener, under
+	// remote.listen.trustedProxies.
+	remoteIP upstream.RemoteFunc
 }
 
 // server is one enabled server in a snapshot.
