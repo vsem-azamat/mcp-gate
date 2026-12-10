@@ -81,15 +81,8 @@ func runCheck(ctx context.Context, args []string, env lookupEnv, stdout, stderr 
 		}
 	}
 	sort.Strings(names)
-	key, err := escrowKey(cfg, env)
+	key, err := checkBuild(cfg, env)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "mcp-gate check: %s:\n  %s\n", fs.Arg(0), err)
-		return exitUsage
-	}
-	// Built as serve and a reload build it, starting nothing, so that check accepts what they do.
-	if _, err := gate.New(gate.Options{
-		Config: cfg, Environ: childEnviron(parentEnviron(), cfg.Escrow.KeyHashVars...), Version: version.Get().Version, EscrowKey: key,
-	}); err != nil {
 		_, _ = fmt.Fprintf(stderr, "mcp-gate check: %s:\n  %s\n", fs.Arg(0), err)
 		return exitUsage
 	}
@@ -106,6 +99,41 @@ func runCheck(ctx context.Context, args []string, env lookupEnv, stdout, stderr 
 		logger = slog.New(slog.NewTextHandler(stderr, nil))
 	}
 	return connectAll(ctx, cfg, names, oauth.NewStore(*stateDir), *timeout, logger, stdout)
+}
+
+// checkBuild resolves the escrow key of a loaded config and builds the gate from it as serve and
+// a reload build it, starting nothing, so that check accepts what they do. The gate is built on a
+// throwaway state directory, so that nothing of a running gate's state is read or written.
+func checkBuild(cfg *config.Config, env lookupEnv) (*escrow.Key, error) {
+	key, err := escrowKey(cfg, env)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "mcp-gate-check-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if _, err := gate.New(gate.Options{
+		Config: cfg, Environ: childEnviron(parentEnviron(), cfg.Escrow.KeyHashVars...), Version: version.Get().Version, EscrowKey: key,
+		StateDir: dir,
+	}); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// checkConfigData checks a config file's bytes as check does without -connect, and returns its
+// warnings.
+func checkConfigData(data []byte, env lookupEnv) ([]string, error) {
+	cfg, err := config.Parse(data, config.LookupFunc(env))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := checkBuild(cfg, env); err != nil {
+		return nil, err
+	}
+	return cfg.Warnings, nil
 }
 
 // escrowLine says whether the escrow would be on, where its key hash comes from (never the hash)

@@ -1,4 +1,4 @@
-package escrow
+package localsock
 
 import (
 	"bytes"
@@ -22,12 +22,12 @@ func fdPeerCred(fd int) (uid, pid int, err error) {
 // maxTreeDepth bounds the walk up the process tree.
 const maxTreeDepth = 4096
 
-// outsideGateTree reports whether the process pid is neither the gate nor one of its
+// OutsideGateTree reports whether the process pid is neither the gate nor one of its
 // descendants, walking up the parent IDs in /proc/<pid>/stat. The gate is a child subreaper, so
 // a descendant whose parent exits is reparented to the gate and stays in its tree. When a
 // process on the way cannot be read (it has exited, or another user's /proc entries are hidden
 // by ProtectProc= or hidepid), the answer is false: the peer then needs the key.
-func outsideGateTree(pid int) bool { return outsideTree(pid, os.Getpid(), parentPID) }
+func OutsideGateTree(pid int) bool { return outsideTree(pid, os.Getpid(), parentPID) }
 
 // outsideTree walks up from pid with parent and reports whether it reaches init without
 // passing self.

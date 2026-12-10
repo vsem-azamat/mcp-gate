@@ -347,10 +347,8 @@ func (c *Config) validateRemoteUsers(add func(path, format string, args ...any))
 			continue
 		}
 		// Addresses and subjects are values, so the messages do not quote them.
-		if a, err := mail.ParseAddress(u.Email); err != nil || a.Address != u.Email || a.Name != "" {
-			add(path+".email", "must be a plain email address, such as person@example.com")
-		} else if _, ok := NormalEmail(u.Email); !ok {
-			add(path+".email", "must be ASCII; addresses are compared without letter case only in ASCII")
+		if err := CheckRemoteEmail(u.Email); err != nil {
+			add(path+".email", "%s", err.Error())
 		} else if other, ok := emails[strings.ToLower(u.Email)]; ok {
 			add(path+".email", "is also the address of the user %s", other)
 		} else {
@@ -381,6 +379,18 @@ func (c *Config) validateRemoteUsers(add func(path, format string, args ...any))
 			c.warn(path+".access", "reaches no enabled server of any bundle, so the user cannot sign in")
 		}
 	}
+}
+
+// CheckRemoteEmail checks the address of a remote user: a plain email address in ASCII. The error
+// does not quote it.
+func CheckRemoteEmail(addr string) error {
+	if a, err := mail.ParseAddress(addr); err != nil || a.Address != addr || a.Name != "" {
+		return errors.New("must be a plain email address, such as person@example.com")
+	}
+	if _, ok := NormalEmail(addr); !ok {
+		return errors.New("must be ASCII; addresses are compared without letter case only in ASCII")
+	}
+	return nil
 }
 
 // remoteUser reports whether name is a user of remote.users.

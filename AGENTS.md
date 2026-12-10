@@ -59,15 +59,19 @@ This repository is public. Before every commit and PR, check that nothing privat
 | Path | Contents |
 | --- | --- |
 | `cmd/mcp-gate/` | The `mcp-gate` binary: subcommands, flags, environment |
+| `internal/access/` | `mcp-gate access` edit layer: remote users, their access and tool policies read from a config file, edited, and written back entry by entry keeping comments; the atomic save with a backup |
+| `internal/accesstui/` | The terminal UI of `mcp-gate access` (bubbletea), over `internal/access` and the control socket |
 | `internal/audit/` | The audit record of a request, its kinds and outcomes, the sink interface and the `call` line writer |
 | `internal/authserver/` | OAuth authorization server of the remote listener: metadata, client registration and metadata documents, sign-in through an OpenID Connect provider, codes, tokens, refresh, the state file |
 | `internal/compare/` | Catalog reading, normalisation, diff and snapshots for `mcp-gate compare` |
 | `internal/config/` | Config file: strict YAML, `${VAR}` expansion, defaults, validation |
 | `internal/config/importer/` | Conversion of an mcp-proxy `config.json` for `mcp-gate import` |
+| `internal/control/` | The control socket in the state directory: peer-credential authorization, tool lists, remote sign-ins and their revocation, config check and reload, and its client |
 | `internal/downstream/` | Supervisor of one downstream server: stdio line connection, size-limited HTTP client, probes, restarts, version pin, notifications |
 | `internal/escrow/` | Secret escrow: key hash sources, in-memory store, replacer that keeps findings, kept files, the frozen `/_escrow/` HTTP API, its failed-auth limit, the unix socket with peer credentials |
 | `internal/filescan/` | Scanning of the files download tools write: paths, safe opening under roots, withholding, failing closed |
 | `internal/gate/` | `mcp-gate serve` assembled: per-server runtimes, mirrors and routes in a snapshot per config, the aggregate route, its token check and its views per access and token policy, readiness, `/_status`, learned pins file, reloads and the classification of config fields, shutdown |
+| `internal/localsock/` | Unix sockets of the gate: listening safely in a checked directory, peer credentials, the walk up the process tree |
 | `internal/metrics/` | Prometheus counts fed by the audit sink and hooks, and the text exposition format |
 | `internal/oauth/` | OAuth client of HTTP servers: discovery, registration, login and revocation for `mcp-gate auth`, the grant store, the token source that refreshes |
 | `internal/policy/` | Server filters and token policy filters, their decisions, the one algorithm for which resource URIs may be read, URI normalization |

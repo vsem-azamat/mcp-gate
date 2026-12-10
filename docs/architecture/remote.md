@@ -11,6 +11,8 @@ How the remote listener serves bundles of servers to OAuth clients, such as host
 | [`internal/authserver`](../../internal/authserver/server.go) | The authorization server: metadata, dynamic registration and client ID metadata documents, the sign-in through the login provider, codes, tokens and refresh, the state file |
 | [`internal/gate`](../../internal/gate/remote.go) | The remote listener and its mux, a route per bundle with a view per user, the reload of the authorization server |
 | [`internal/config`](../../internal/config/remote.go) | The `remote` block, its defaults, validation, and `RemoteReach`: the servers of a bundle a user reaches |
+| [`internal/control`](../../internal/control/control.go) | The control socket: the sign-ins (`authserver.Server.Grants`) and their revocation (`Revoke`), the tool lists, the check and reload, for `mcp-gate access` |
+| [`internal/access`](../../internal/access/state.go), [`internal/accesstui`](../../internal/accesstui/model.go) | `mcp-gate access`: the users, their access and tool policies read from the config file and written back entry by entry, and the terminal UI over them |
 
 ## Request path
 
@@ -38,6 +40,8 @@ The remote listener has its own mux, built into each snapshot (`snapshot.remoteM
 A client registered but not yet used is kept by no one but itself: its client ID is `r.` and the sealed registration, valid for a day, and it is stored when it first signs someone in. A sign-in in progress is kept by no one but the browser. `/oauth/authorize` seals the checked request (AES-GCM, a key made at start, `seal.go`) into the consent page, and the confirmation seals it again, with the nonce and PKCE verifier toward the provider, into the provider's `state`. Both carry the value of the browser's binding cookie, itself sealed by the gate so that a planted value is replaced, and are accepted only with that cookie and while the client, redirect URI and bundle are still allowed; the provider's answer is accepted once, so a confirmation posted from another site, or a provider's answer opened in another browser, gets an error page. So filling the server with sign-ins costs nothing, and a restart ends those in progress.
 
 Tokens and codes are 32 random bytes, base64url; only their SHA-256 digests are kept. `sweepLocked` drops what expired, grants that `grantValidLocked` no longer holds, stale subject records and idle clients; it runs at start, on reload (`Reconfigure`), and on a code exchange or refresh with a real code or refresh token, so that requests anyone can send never pay for it. A grant's end removes its access tokens with it.
+
+`Grants` lists the grants that still hold, each named by the first 16 hex digits of the SHA-256 of its internal ID, and `Revoke` ends one by that name as a removed user's grant ends (`dropGrantLocked`, then the state file is written); the control socket serves both, so the state file has one writer.
 
 `limit.go` rate-limits registration, the sign-in endpoints and, generously, the token endpoint per client address (an IPv6 address by its /64), at most 10000 addresses per limit with the least recently seen forgotten, taken from `remote.listen.trustedProxies` through the gate's `ClientIP` function, and lets warnings caused by unauthenticated requests through at about one a second. Client ID metadata documents are cached for 5 minutes, failures included, with at most 4 fetches at once; a request waits up to 5 seconds for one.
 

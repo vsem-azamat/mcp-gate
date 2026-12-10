@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -117,9 +118,13 @@ func runServe(ctx context.Context, args []string, env lookupEnv, stderr io.Write
 			logger.Warn("cannot notify systemd", "state", state, "error", err.Error())
 		}
 	}
-	g, err := gate.New(gate.Options{
+	var g *gate.Gate
+	g, err = gate.New(gate.Options{
 		Config: cfg, Environ: childEnviron(parentEnviron(), cfg.Escrow.KeyHashVars...), StateDir: *stateDir, Version: version.Get().Version, Logger: logger,
 		EscrowKey: key, Notify: notify, Level: levelVar,
+		CheckConfig:  func(data []byte) ([]string, error) { return checkConfigData(data, env) },
+		ReloadConfig: func(ctx context.Context) error { return reload(ctx, g, fs.Arg(0), env, logger) },
+		ConfigPath:   absPath(fs.Arg(0)),
 	})
 	if err != nil {
 		logger.Error("cannot start", "error", err.Error())
@@ -139,7 +144,7 @@ func runServe(ctx context.Context, args []string, env lookupEnv, stderr io.Write
 			case <-reloads.Done():
 				return
 			case <-hup:
-				reload(reloads, g, fs.Arg(0), env, logger)
+				_ = reload(reloads, g, fs.Arg(0), env, logger)
 			}
 		}
 	}()
@@ -154,9 +159,17 @@ func runServe(ctx context.Context, args []string, env lookupEnv, stderr io.Write
 	return exitOK
 }
 
+// absPath returns path made absolute, or path when that fails.
+func absPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
 // reload loads the config file again and applies it. A config that does not load, or that the
-// gate cannot apply, is logged and the running one stays.
-func reload(ctx context.Context, g *gate.Gate, path string, env lookupEnv, logger *slog.Logger) {
+// gate cannot apply, is logged and returned, and the running one stays.
+func reload(ctx context.Context, g *gate.Gate, path string, env lookupEnv, logger *slog.Logger) error {
 	var called, loaded bool
 	err := g.Reload(ctx, func() (*config.Config, error) {
 		called = true
@@ -178,6 +191,7 @@ func reload(ctx context.Context, g *gate.Gate, path string, env lookupEnv, logge
 	default:
 		logger.Error("cannot apply the config; keeping the running one", "error", err.Error())
 	}
+	return err
 }
 
 // listen returns the listening socket systemd passed, or else opens listen.addr. A passed socket
