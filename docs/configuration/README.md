@@ -191,7 +191,7 @@ policies:
 | `remote.login.clientID`, `clientSecret` | required, none | The client the provider registered for the gate; its redirect URI is `<remote.url>/oauth/callback` |
 | `remote.login.scopes` | `openid email` | Scopes asked of the provider; must include `openid` |
 | `remote.login.authoritativeDomains` | none | Email domains whose addresses are the provider's own accounts (`gmail.com` at Google). A user there without `subject` is bound to the account of its first sign-in; a user elsewhere needs `subject`, since a provider can vouch for an address a former owner still has |
-| `remote.clients.redirectURIs` | required | The only redirect URIs a client may use, compared exactly |
+| `remote.clients.redirectURIs` | required | The only redirect URIs a client may use, compared exactly. List only clients that tie their callback to the browser session that started it: anyone can start a sign-in toward a listed URI and send the link to a user, and the consent page is then all that stands in the way |
 | `remote.clients.metadataDocumentHosts` | none | Hosts whose https URLs are read as client ID metadata documents; none turns them off |
 | `remote.clients.dynamicRegistration` | `true` | Serve `/oauth/register` |
 | `remote.tokens.accessTTL` | `1h` | Lifetime of an access token, at most `24h` |

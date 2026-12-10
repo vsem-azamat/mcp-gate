@@ -1,6 +1,7 @@
 package authserver
 
 import (
+	"container/list"
 	"mime"
 	"net"
 	"net/http"
@@ -21,53 +22,56 @@ type limit struct {
 var (
 	limitRegister  = limit{"register", 6 * time.Minute, 10} // ten at once, then ten an hour
 	limitAuthorize = limit{"authorize", 2 * time.Second, 30}
-	limitToken     = limit{"token", time.Second, 30}
 )
 
-// maxLimited bounds the addresses the limiter tracks; past it, the idle ones are forgotten
-// and, if none is idle, every address shares one bucket per limit.
+// maxLimited bounds the addresses each limit tracks; past it the least recently seen one is
+// forgotten, so an attacker with many addresses can only reset buckets, never make others
+// share one.
 const maxLimited = 10000
 
 type limiter struct {
-	now     func() time.Time
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	now    func() time.Time
+	mu     sync.Mutex
+	tables map[string]*lruTable // by limit name
+}
+
+type lruTable struct {
+	order *list.List // of *bucket, most recent first
+	byKey map[string]*list.Element
 }
 
 type bucket struct {
-	l    *rate.Limiter
-	seen time.Time
+	key string
+	l   *rate.Limiter
 }
 
 func newLimiter(now func() time.Time) *limiter {
-	return &limiter{now: now, buckets: map[string]*bucket{}}
+	return &limiter{now: now, tables: map[string]*lruTable{}}
 }
 
 func (lm *limiter) allow(addr string, l limit) bool {
 	now := lm.now()
+	key := addrKey(addr)
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
-	key := l.name + " " + addrKey(addr)
-	b := lm.buckets[key]
-	if b == nil {
-		if len(lm.buckets) >= maxLimited {
-			for k, ob := range lm.buckets {
-				if now.Sub(ob.seen) > time.Hour {
-					delete(lm.buckets, k)
-				}
-			}
-			if len(lm.buckets) >= maxLimited {
-				key = l.name + " *"
-				b = lm.buckets[key]
-			}
-		}
-		if b == nil {
-			b = &bucket{l: rate.NewLimiter(rate.Every(l.every), l.burst)}
-			lm.buckets[key] = b
-		}
+	t := lm.tables[l.name]
+	if t == nil {
+		t = &lruTable{order: list.New(), byKey: map[string]*list.Element{}}
+		lm.tables[l.name] = t
 	}
-	b.seen = now
-	return b.l.AllowN(now, 1)
+	e := t.byKey[key]
+	if e == nil {
+		if t.order.Len() >= maxLimited {
+			old := t.order.Back()
+			t.order.Remove(old)
+			delete(t.byKey, old.Value.(*bucket).key) //nolint:forcetypeassert // the list holds only buckets
+		}
+		e = t.order.PushFront(&bucket{key: key, l: rate.NewLimiter(rate.Every(l.every), l.burst)})
+		t.byKey[key] = e
+	} else {
+		t.order.MoveToFront(e)
+	}
+	return e.Value.(*bucket).l.AllowN(now, 1) //nolint:forcetypeassert // the list holds only buckets
 }
 
 // addrKey is the address a limit counts: the host of host:port, an IPv6 address by its /64.

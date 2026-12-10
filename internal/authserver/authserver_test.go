@@ -3,6 +3,7 @@ package authserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -138,16 +139,47 @@ func TestRegistrationLimits(t *testing.T) {
 		t.Fatal("a registration wrote the state file")
 	}
 
-	// New clients past the limit: the young ones are kept, so a flood cannot end a sign-in.
-	for i := len(s.fresh); i < maxFreshClients; i++ {
-		s.fresh[randomToken()] = &client{CreatedAt: now}
+	// A registration is its sealed client ID: known for a day, unknown when changed.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, PathRegister, strings.NewReader(`{"redirect_uris":["https://chat.example.com/callback"],"token_endpoint_auth_method":"none","client_name":"Chat\u202eevil"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = "203.0.113.1:1"
+	s.register(w, r)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	id, _ := out["client_id"].(string)
+	info, err := s.clientInfo(t.Context(), id)
+	if err != nil || info.Name != "Chatevil" {
+		t.Fatalf("a registered client: %+v %v", info, err)
 	}
-	if register("198.51.100.1:1") == http.StatusCreated {
-		t.Fatal("a registration evicted a client that may be signing in")
+	if _, err := s.clientInfo(t.Context(), id[:len(id)-2]+"AA"); err == nil {
+		t.Fatal("a changed client ID was accepted")
 	}
-	now = now.Add(freshClientGrace)
-	if register("198.51.100.2:1") != http.StatusCreated || len(s.fresh) != maxFreshClients {
-		t.Fatalf("an old new client was not evicted: %d", len(s.fresh))
+	now = now.Add(unusedClientTTL + time.Minute)
+	if _, err := s.clientInfo(t.Context(), id); err == nil {
+		t.Fatal("a registration unused for a day was accepted")
+	}
+}
+
+func TestLimiterEvictsLeastRecent(t *testing.T) {
+	now := time.Now()
+	lm := newLimiter(func() time.Time { return now })
+	for range limitRegister.burst {
+		lm.allow("192.0.2.1:1", limitRegister)
+	}
+	if lm.allow("192.0.2.1:1", limitRegister) {
+		t.Fatal("past the burst")
+	}
+	// Many other addresses push the owner's bucket out: it starts again, and the others never
+	// share a bucket with it.
+	for i := range maxLimited {
+		lm.allow(fmt.Sprintf("[2001:db8:%x::1]:1", i), limitRegister)
+	}
+	if !lm.allow("192.0.2.1:1", limitRegister) || !lm.allow("198.51.100.7:1", limitRegister) {
+		t.Fatal("a full table refused a new address")
+	}
+	if n := lm.tables[limitRegister.name].order.Len(); n > maxLimited {
+		t.Fatalf("%d buckets", n)
 	}
 }
 

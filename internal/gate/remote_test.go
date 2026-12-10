@@ -532,9 +532,36 @@ func TestRemoteBrowserBinding(t *testing.T) {
 	if err != nil || res.StatusCode != http.StatusSeeOther {
 		t.Fatalf("confirmation: %v %v", err, res)
 	}
-	res, err = browse(t.Context(), newBrowser(), res.Header.Get("Location")) //nolint:bodyclose // read and closed by browse
+	providerURL := res.Header.Get("Location")
+	res, err = browse(t.Context(), newBrowser(), providerURL) //nolint:bodyclose // read and closed by browse
 	if err != nil || res.StatusCode != http.StatusBadRequest || res.Header.Get("Location") != "" {
 		t.Fatalf("the provider's answer in another browser: %v %v", err, res)
+	}
+
+	// The provider's answer is used once.
+	toCallback := newBrowser()
+	toCallback.Jar = victim.Jar
+	toCallback.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		if req.URL.Path == "/oauth/callback" || strings.HasPrefix(req.URL.String(), remoteCallback) {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	res, err = browse(t.Context(), toCallback, providerURL) //nolint:bodyclose // read and closed by browse
+	if err != nil || res.StatusCode != http.StatusFound {
+		t.Fatalf("provider: %v %v", err, res)
+	}
+	callbackURL := res.Header.Get("Location")
+	for i, want := range []int{http.StatusFound, http.StatusBadRequest} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, callbackURL, nil)
+		res, err := toCallback.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatalf("answer %d: %d, want %d", i+1, res.StatusCode, want)
+		}
 	}
 }
 

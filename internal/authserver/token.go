@@ -20,11 +20,6 @@ func tokenError(w http.ResponseWriter, code string) {
 
 // token handles POST /oauth/token.
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
-	if !s.allow(r, limitToken) {
-		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down"})
-		return
-	}
 	if !readForm(w, r) {
 		tokenError(w, "invalid_request")
 		return
@@ -91,13 +86,14 @@ func (s *Server) exchangeCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.used = true
-	if cl := s.fresh[clientID]; cl != nil {
-		// The client signed someone in: it is kept from now on.
-		delete(s.fresh, clientID)
-		if len(s.st.Clients) >= maxClients {
-			s.evictClientLocked()
+	if s.st.Clients[clientID] == nil {
+		if cl := s.clientLocked(clientID); cl != nil {
+			// The client signed someone in: it is stored from now on.
+			if len(s.st.Clients) >= maxClients {
+				s.evictClientLocked()
+			}
+			s.st.Clients[clientID] = cl
 		}
-		s.st.Clients[clientID] = cl
 	}
 	if cl := s.st.Clients[clientID]; cl != nil {
 		cl.UsedAt = now

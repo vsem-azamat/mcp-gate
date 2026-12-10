@@ -70,10 +70,7 @@ func (s *Server) clientInfo(ctx context.Context, clientID string) (*clientInfo, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := s.st.Clients[clientID]
-	if c == nil {
-		c = s.fresh[clientID]
-	}
+	c := s.clientLocked(clientID)
 	if c == nil {
 		return nil, errors.New("the client is not registered")
 	}
@@ -209,27 +206,16 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := cleanName(reg.ClientName)
-	id := randomToken()
 	c := &client{Name: name, RedirectURIs: reg.RedirectURIs, AuthMethod: method, CreatedAt: s.now()}
 	secret := ""
 	if method != authNone {
 		secret = randomToken()
 		c.SecretHash = digest(secret)
 	}
-	// A new client is kept in memory until it signs someone in, so registrations never write
-	// the state file; past the limit the oldest is forgotten unless it may be mid-sign-in.
-	s.mu.Lock()
-	s.sweepLocked()
-	if len(s.fresh) >= maxFreshClients && !s.evictFreshLocked() {
-		s.mu.Unlock()
-		s.warn("registration refused: too many new clients")
-		w.Header().Set("Retry-After", "600")
-		registrationError(w, "invalid_client_metadata", "this server has too many new clients; try later")
-		return
-	}
-	s.fresh[id] = c
-	s.mu.Unlock()
-	s.logger.Debug("client registered", "client", logClient(id), "name", name)
+	// A new client is kept by no one but itself: its ID is the sealed registration, so that
+	// registrations cost the server no memory or disk. It is stored at its first sign-in.
+	id := sealedClientPrefix + s.seal.seal(sealClient, c)
+	s.logger.Debug("client registered", "name", name)
 	out := map[string]any{
 		"client_id": id, "client_id_issued_at": c.CreatedAt.Unix(), "redirect_uris": c.RedirectURIs,
 		"token_endpoint_auth_method": method, "grant_types": []string{"authorization_code", "refresh_token"},
@@ -245,20 +231,24 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, out)
 }
 
-// evictFreshLocked forgets the oldest new client older than freshClientGrace; false when every
-// one is younger, and may be in a sign-in.
-func (s *Server) evictFreshLocked() bool {
-	oldest := ""
-	for id, c := range s.fresh {
-		if s.now().Sub(c.CreatedAt) >= freshClientGrace && (oldest == "" || c.CreatedAt.Before(s.fresh[oldest].CreatedAt)) {
-			oldest = id
-		}
+// sealedClientPrefix starts the ID of a client registered but not yet stored.
+const sealedClientPrefix = "r."
+
+// clientLocked returns a client by ID: a stored one, or one whose sealed registration is valid
+// and less than unusedClientTTL old; nil for none.
+func (s *Server) clientLocked(id string) *client {
+	if c := s.st.Clients[id]; c != nil {
+		return c
 	}
-	if oldest == "" {
-		return false
+	sealed, ok := strings.CutPrefix(id, sealedClientPrefix)
+	if !ok || len(sealed) > maxSealedBytes {
+		return nil
 	}
-	delete(s.fresh, oldest)
-	return true
+	var c client
+	if s.seal.open(sealClient, sealed, &c) != nil || s.now().Sub(c.CreatedAt) > unusedClientTTL {
+		return nil
+	}
+	return &c
 }
 
 // evictClientLocked forgets the oldest registered client that holds no grant; false when every
@@ -305,10 +295,7 @@ func (s *Server) authenticateClientLocked(r *http.Request) (string, bool) {
 	if id == "" {
 		return "", false
 	}
-	c := s.st.Clients[id]
-	if c == nil {
-		c = s.fresh[id]
-	}
+	c := s.clientLocked(id)
 	if c == nil {
 		// A metadata document client is public; its binding to the code or grant is checked
 		// by the caller.
@@ -359,8 +346,9 @@ var errCIMDBusy = errors.New("too many metadata documents are being fetched")
 
 // cimdCache keeps fetched metadata documents, and failures, for cimdCacheTTL, and lets at most
 // cimdConcurrent fetches run at once, so that authorization requests cannot make the gate fetch
-// on each of them.
+// on each of them. A request waits for a free fetch while its context lets it.
 type cimdCache struct {
+	now     func() time.Time
 	sem     chan struct{}
 	mu      sync.Mutex
 	entries map[string]*cimdEntry
@@ -373,46 +361,70 @@ type cimdEntry struct {
 	expires time.Time
 }
 
-func newCIMDCache() *cimdCache {
-	return &cimdCache{sem: make(chan struct{}, cimdConcurrent), entries: map[string]*cimdEntry{}}
+func newCIMDCache(now func() time.Time) *cimdCache {
+	return &cimdCache{now: now, sem: make(chan struct{}, cimdConcurrent), entries: map[string]*cimdEntry{}}
+}
+
+func (e *cimdEntry) finished() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// makeRoomLocked drops expired entries and, if still full, the finished one that expires first.
+func (c *cimdCache) makeRoomLocked() {
+	now := c.now()
+	for k, e := range c.entries {
+		if e.finished() && now.After(e.expires) {
+			delete(c.entries, k)
+		}
+	}
+	for len(c.entries) >= cimdCacheSize {
+		first := ""
+		for k, e := range c.entries {
+			if e.finished() && (first == "" || e.expires.Before(c.entries[first].expires)) {
+				first = k
+			}
+		}
+		if first == "" {
+			return // all in flight; bounded by cimdConcurrent waiting fetches
+		}
+		delete(c.entries, first)
+	}
 }
 
 func (c *cimdCache) get(ctx context.Context, id string, fetch func(context.Context, string) (*clientInfo, error)) (*clientInfo, error) {
 	c.mu.Lock()
 	e := c.entries[id]
-	if e != nil {
-		select {
-		case <-e.done:
-			if time.Now().After(e.expires) {
-				e = nil
-			}
-		default:
-		}
+	if e != nil && e.finished() && c.now().After(e.expires) {
+		e = nil
 	}
 	if e == nil {
 		if len(c.entries) >= cimdCacheSize {
-			for k, old := range c.entries {
-				select {
-				case <-old.done:
-					delete(c.entries, k)
-				default:
-				}
-			}
+			c.makeRoomLocked()
+		}
+		if len(c.entries) >= cimdCacheSize {
+			c.mu.Unlock()
+			return nil, errCIMDBusy
 		}
 		e = &cimdEntry{done: make(chan struct{})}
 		c.entries[id] = e
 		c.mu.Unlock()
+		wait, cancel := context.WithTimeout(ctx, cimdTimeout)
 		select {
 		case c.sem <- struct{}{}:
+			cancel()
 			// A fetch outlives the request that started it, bounded by cimdTimeout.
 			e.info, e.err = fetch(context.WithoutCancel(ctx), id)
 			<-c.sem
-		default:
+			e.expires = c.now().Add(cimdCacheTTL)
+		case <-wait.Done():
+			cancel()
 			e.err = errCIMDBusy
-		}
-		e.expires = time.Now().Add(cimdCacheTTL)
-		if errors.Is(e.err, errCIMDBusy) {
-			e.expires = time.Now() // not cached
+			e.expires = c.now() // not cached
 		}
 		close(e.done)
 	} else {

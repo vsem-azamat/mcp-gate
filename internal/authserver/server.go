@@ -25,11 +25,10 @@ const (
 	pendingTTL       = 10 * time.Minute // from the authorization request to the provider's answer
 	bindingTTL       = 24 * time.Hour   // the browser's binding cookie
 	maxClients       = 1000             // clients that signed someone in, kept in the state file
-	maxFreshClients  = 1000             // clients registered but not yet used, kept in memory
-	freshClientGrace = 15 * time.Minute // a fresh client is not evicted before this age
 	unusedClientTTL  = 24 * time.Hour   // a client registered but never used to sign in
 	idleClientTTL    = 30 * 24 * time.Hour
 	maxGrantsPerUser = 50
+	maxUsedSignins   = 10000 // provider answers remembered as used
 	maxFormBytes     = 64 << 10
 	formReadTimeout  = 10 * time.Second
 	discoveryRetry   = 30 * time.Second // a failed discovery of the provider is not retried sooner
@@ -76,10 +75,10 @@ type Server struct {
 	mu       sync.Mutex
 	cfg      *config.Config
 	st       *state
-	fresh    map[string]*client      // registered, not yet used to sign in; memory only
 	access   map[string]*accessToken // by digest
 	codes    map[string]*code        // by digest
 	refresh  map[string]string       // refresh digest (current or retired) → grant ID
+	used     map[string]time.Time    // nonces of sign-ins whose provider answer came, until they expire
 	login    *login                  // the provider, discovered on first use
 	loginErr error                   // the last failed discovery, until loginRetry
 	retryAt  time.Time
@@ -113,8 +112,8 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	s := &Server{
 		logger: opts.Logger.With("component", "remote"), http: opts.HTTPClient, now: opts.Now, path: path,
 		seal: newSealer(), clientIP: opts.ClientIP, limits: newLimiter(opts.Now), logLimit: rate.NewLimiter(rate.Every(time.Second), 20),
-		cimd: newCIMDCache(),
-		cfg:  cfg, st: st, fresh: map[string]*client{}, access: map[string]*accessToken{}, codes: map[string]*code{}, refresh: map[string]string{},
+		cimd: newCIMDCache(opts.Now),
+		cfg:  cfg, st: st, access: map[string]*accessToken{}, codes: map[string]*code{}, used: map[string]time.Time{}, refresh: map[string]string{},
 	}
 	for id, g := range st.Grants {
 		s.refresh[g.RefreshHash] = id
@@ -229,14 +228,14 @@ func (s *Server) sweepLocked() bool {
 			delete(s.access, h)
 		}
 	}
+	for n, exp := range s.used {
+		if !now.Before(exp) {
+			delete(s.used, n)
+		}
+	}
 	for h, c := range s.codes {
 		if !now.Before(c.expires) {
 			delete(s.codes, h)
-		}
-	}
-	for id, c := range s.fresh {
-		if now.Sub(c.CreatedAt) > unusedClientTTL {
-			delete(s.fresh, id)
 		}
 	}
 	inUse := map[string]bool{}

@@ -177,10 +177,9 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		Client: clientID, RedirectURI: redirectURI, ClientState: clientState, Challenge: q.Get("code_challenge"),
 		Bundle: bundle, Binding: s.browserBinding(w, r), Expires: s.now().Add(pendingTTL),
 	}
-	ru, _ := url.Parse(redirectURI) // an allowed redirect URI, valid by config validation
 	iu, _ := url.Parse(s.issuer())
 	writeConsent(w, consentData{
-		Host: iu.Host, Bundle: bundle, Name: info.Name, RedirectHost: ru.Scheme + "://" + ru.Host,
+		Host: iu.Host, Bundle: bundle, Name: info.Name, RedirectURI: redirectURI,
 		Action: PathAuthorize, Request: s.seal.seal(sealConsent, req),
 	})
 }
@@ -206,6 +205,10 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	if !s.boundTo(r, req.Binding) {
 		s.warn("authorization refused: the confirmation came without the browser's cookie")
 		errorPage(w, "This sign-in was started in another browser. Start again from your application.")
+		return
+	}
+	if !s.stillAllowed(r.Context(), &req) {
+		errorPage(w, "The application or its redirect URI is no longer allowed.")
 		return
 	}
 	l, err := s.provider(r.Context())
@@ -276,19 +279,27 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Too many requests.", http.StatusTooManyRequests)
 		return
 	}
+	if !s.stillAllowed(r.Context(), &p.request) {
+		errorPage(w, "The application or its redirect URI is no longer allowed.")
+		return
+	}
+	if !s.useSignin(p.Nonce, p.Expires) {
+		errorPage(w, "This sign-in was already used. Start again from your application.")
+		return
+	}
 	if q.Get("error") != "" {
-		s.logger.Info("sign-in refused by the provider")
+		s.warn("sign-in refused by the provider")
 		s.redirectError(w, r, p.RedirectURI, p.ClientState, "access_denied")
 		return
 	}
 	id, reason, err := s.identify(r.Context(), &p, q.Get("code"))
 	if err != nil {
-		s.logger.Error("sign-in failed", "error", err.Error())
+		s.warn("sign-in failed", "error", err.Error())
 		s.redirectError(w, r, p.RedirectURI, p.ClientState, "server_error")
 		return
 	}
 	if reason != "" {
-		s.logger.Warn("sign-in refused", "reason", reason, "bundle", p.Bundle)
+		s.warn("sign-in refused", "reason", reason, "bundle", p.Bundle)
 		s.redirectError(w, r, p.RedirectURI, p.ClientState, "access_denied")
 		return
 	}
@@ -302,6 +313,47 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		q2.Set("state", p.ClientState)
 	}
 	redirect(w, r, p.RedirectURI, q2)
+}
+
+// stillAllowed checks a sealed request against the current config: a reload may have removed
+// its client's redirect URI, its client or its bundle since it was sealed.
+func (s *Server) stillAllowed(ctx context.Context, req *request) bool {
+	info, err := s.clientInfo(ctx, req.Client)
+	if err != nil || !slices.Contains(info.RedirectURIs, req.RedirectURI) || !s.allowedRedirect(req.RedirectURI) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Remote.Bundles[req.Bundle] != nil
+}
+
+// useSignin marks a sign-in's provider answer as used; false when it was. The marks are kept
+// until the sign-in expires, at most maxUsedSignins of them, the soonest to expire going first.
+func (s *Server) useSignin(nonce string, expires time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.used[nonce]; ok {
+		return false
+	}
+	if len(s.used) >= maxUsedSignins {
+		now := s.now()
+		for n, exp := range s.used {
+			if !now.Before(exp) {
+				delete(s.used, n)
+			}
+		}
+		for len(s.used) >= maxUsedSignins {
+			first := ""
+			for n, exp := range s.used {
+				if first == "" || exp.Before(s.used[first]) {
+					first = n
+				}
+			}
+			delete(s.used, first)
+		}
+	}
+	s.used[nonce] = expires
+	return true
 }
 
 // identity is who a sign-in proved to be: a user of the config, and the provider's account,

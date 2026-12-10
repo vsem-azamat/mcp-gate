@@ -75,7 +75,7 @@ type grant struct {
 }
 
 // maxRetired bounds the retired refresh digests a grant keeps.
-const maxRetired = 8
+const maxRetired = 256
 
 func newState() *state {
 	return &state{Version: stateVersion, Clients: map[string]*client{}, Grants: map[string]*grant{}, Subjects: map[string]*subjectRecord{}}

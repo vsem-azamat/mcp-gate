@@ -55,6 +55,8 @@ func (sl *sealer) open(purpose, sealed string, v any) error {
 const (
 	sealConsent = "consent"
 	sealSignin  = "signin"
+	sealClient  = "client"
+	sealBinding = "binding"
 )
 
 // maxSealedBytes bounds a sealed value read from a request.
@@ -72,10 +74,11 @@ func (s *Server) bindingCookie() (name string, secure bool) {
 // browserBinding returns the browser's binding value, setting a new cookie when it has none.
 func (s *Server) browserBinding(w http.ResponseWriter, r *http.Request) string {
 	name, secure := s.bindingCookie()
-	if c, err := r.Cookie(name); err == nil && len(c.Value) == 43 {
-		return c.Value
+	var mine string
+	if c, err := r.Cookie(name); err == nil && len(c.Value) <= 256 && s.seal.open(sealBinding, c.Value, &mine) == nil {
+		return c.Value // one this server issued: a planted value is not taken over
 	}
-	v := randomToken()
+	v := s.seal.seal(sealBinding, randomToken())
 	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure is set whenever remote.url is https; a loopback http URL cannot carry it
 		Name: name, Value: v, Path: "/", MaxAge: int(bindingTTL / time.Second),
 		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
@@ -102,8 +105,8 @@ button{font:inherit;padding:.6rem 1.2rem;border-radius:.4rem;border:0;background
 <h1>Connect to {{.Bundle}}</h1>
 <p>An application asks to use <strong>{{.Bundle}}</strong> on {{.Host}} in your name.</p>
 <dl>
-<dt>Application, as it names itself</dt><dd>{{if .Name}}{{.Name}}{{else}}(no name){{end}}</dd>
-<dt>It receives access at</dt><dd>{{.RedirectHost}}</dd>
+<dt>Application, as it names itself (not verified)</dt><dd>{{if .Name}}{{.Name}}{{else}}(no name){{end}}</dd>
+<dt>Access is sent to</dt><dd>{{.RedirectURI}}</dd>
 </dl>
 <p class="warn">Continue only if you started connecting this application yourself just now. If someone sent you this link, close this page.</p>
 <form method="post" action="{{.Action}}">
@@ -114,7 +117,7 @@ button{font:inherit;padding:.6rem 1.2rem;border-radius:.4rem;border:0;background
 `))
 
 type consentData struct {
-	Host, Bundle, Name, RedirectHost, Action, Request string
+	Host, Bundle, Name, RedirectURI, Action, Request string
 }
 
 // writeConsent serves the consent page; it cannot be framed or run scripts.
