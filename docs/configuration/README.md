@@ -186,7 +186,7 @@ policies:
 | --- | --- | --- |
 | `remote.url` | required | Public base URL, https without a path; the OAuth issuer, the base of `/<bundle>/mcp`, and the only Host the listener answers |
 | `remote.listen.addr` | required | `host:port` of the remote listener; not `listen.addr` or `metrics.addr` |
-| `remote.listen.trustedProxies` | `127.0.0.1/32 ::1/128` | Proxies whose `X-Forwarded-For` is believed for the rate limits and the log |
+| `remote.listen.trustedProxies` | `127.0.0.1/32 ::1/128` | Proxies whose `X-Forwarded-For` is believed for the per-address rate limits and their warnings |
 | `remote.login.issuer` | required | Issuer URL of the OpenID Connect provider, found by discovery |
 | `remote.login.clientID`, `clientSecret` | required, none | The client the provider registered for the gate; its redirect URI is `<remote.url>/oauth/callback` |
 | `remote.login.scopes` | `openid email` | Scopes asked of the provider; must include `openid` |
@@ -201,7 +201,7 @@ policies:
 | `remote.users.<user>.subject` | recorded | The provider's ID of the account. Without it, a user in an authoritative domain is bound to the account of its first sign-in; any other user is refused, and the log names the `sub` to set here |
 | `remote.users.<user>.access` | required | Bundles and servers the user may reach; on a bundle the user reaches its servers that are also in this list |
 
-A user name may not be a token name, and `policies.<user>` narrows what the user sees as a token policy does. Changes to `remote` apply on reload, except turning it on or off and `remote.listen.addr`, which need a restart; a user removed, given another address or `subject`, or no longer reaching a bundle loses its tokens at once, and so does everyone when `remote.url` or the issuer changes. Refresh grants, registered clients and recorded subjects survive a restart in `remote/state.json` under the state directory; access tokens do not.
+A user name may not be a token name, and `policies.<user>` narrows what the user sees as a token policy does. Changes to `remote` apply on reload, except turning it on and changing `remote.listen.addr`, which need a restart; a reload that removes `remote` answers 404 on every remote path at once, and the listener closes at the next restart; a user removed, given another address or `subject`, or no longer reaching a bundle loses its tokens at once, and so does everyone when `remote.url` or the issuer changes. Refresh grants, clients that signed someone in and recorded subjects survive a restart in `remote/state.json` under the state directory; access tokens, sign-ins in progress and registrations not yet used to sign in do not, so such a client registers again.
 
 ## Values
 

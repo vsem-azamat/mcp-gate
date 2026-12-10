@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -87,10 +88,10 @@ func TestClientIDMetadataDocument(t *testing.T) {
 	})
 	s := testServer(t, hostTransport{h})
 	ctx := context.Background()
-	if uris, err := s.clientRedirectURIs(ctx, id); err != nil || len(uris) != 1 {
+	if uris, err := s.clientInfo(ctx, id); err != nil || len(uris.RedirectURIs) != 1 {
 		t.Fatalf("good document: %v %v", uris, err)
 	}
-	if uris, err := s.clientRedirectURIs(ctx, id); err != nil || len(uris) != 1 { // from the cache
+	if uris, err := s.clientInfo(ctx, id); err != nil || len(uris.RedirectURIs) != 1 { // from the cache
 		t.Fatalf("good document: %v %v", uris, err)
 	}
 	for _, bad := range []string{
@@ -105,7 +106,7 @@ func TestClientIDMetadataDocument(t *testing.T) {
 		"https://chat.example.com/",                       // no path
 		"https://chat.example.com/oauth/client.json?x=1",  // a query
 	} {
-		if _, err := s.clientRedirectURIs(ctx, bad); err == nil {
+		if _, err := s.clientInfo(ctx, bad); err == nil {
 			t.Errorf("%s was accepted", bad)
 		}
 	}
@@ -290,5 +291,50 @@ func TestStringBool(t *testing.T) {
 		if err := json.Unmarshal([]byte(in), &b); err != nil || bool(b) != want {
 			t.Errorf("%s: %v %v", in, b, err)
 		}
+	}
+}
+
+func TestMetadataFlags(t *testing.T) {
+	s := testServer(t, nil)
+	get := func() map[string]any {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, PathServerMetadata, nil))
+		var md map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &md)
+		return md
+	}
+	if md := get(); md["registration_endpoint"] == nil || md["client_id_metadata_document_supported"] != true {
+		t.Fatalf("metadata %v", md)
+	}
+	off := false
+	cfg := *s.cfg
+	rm := *cfg.Remote
+	rm.Clients.DynamicRegistration = &off
+	rm.Clients.MetadataDocumentHosts = nil
+	cfg.Remote = &rm
+	s.Reconfigure(&cfg)
+	if md := get(); md["registration_endpoint"] != nil || md["client_id_metadata_document_supported"] != nil {
+		t.Fatalf("metadata without registration and documents %v", md)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, PathRegister, strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("registration when off: %d", w.Code)
+	}
+}
+
+func TestGrantsPerUserCap(t *testing.T) {
+	s := testServer(t, nil)
+	start := time.Now()
+	for i := range maxGrantsPerUser + 3 {
+		s.st.Grants[strconv.Itoa(i)] = &grant{User: "owner", CreatedAt: start.Add(time.Duration(i) * time.Second)}
+	}
+	s.mu.Lock()
+	s.capGrantsLocked("owner")
+	s.mu.Unlock()
+	if len(s.st.Grants) != maxGrantsPerUser || s.st.Grants["0"] != nil || s.st.Grants[strconv.Itoa(maxGrantsPerUser+2)] == nil {
+		t.Fatalf("%d grants; the oldest should have gone", len(s.st.Grants))
 	}
 }

@@ -11,6 +11,8 @@ const remoteBase = `
 version: 1
 auth:
   tokens: {laptop: t1}
+admin:
+  tokens: {ops: t2-admin-token}
 servers:
   lights: {stdio: {command: /bin/true}}
   bills: {stdio: {command: /bin/true}}
@@ -89,6 +91,9 @@ func TestRemoteErrors(t *testing.T) {
 		{"unknown server", `bundles: {home: {servers: [nope]}}`, "remote.bundles.home.servers[0]: is not a server"},
 		{"bundle named like a server", `bundles: {lights: {servers: [lights]}}`, "remote.bundles.lights: has the name of a server"},
 		{"user named like a token", `users: {laptop: {email: a@example.com, access: [home]}}`, "remote.users.laptop: has the name of a token"},
+		{"user named like an admin token", `users: {ops: {email: a@example.com, access: [home]}}`, "remote.users.ops: has the name of a token"},
+		{"non-ascii email", `users: {owner: {email: "ówner@example.com", access: [home]}}`, "remote.users.owner.email: must be"},
+		{"bad domain", `login: {issuer: https://accounts.example.com, clientID: x, authoritativeDomains: [Gmail.com]}`, "remote.login.authoritativeDomains[0]"},
 		{"bad email", `users: {owner: {email: "Owner <o@example.com>", access: [home]}}`, "remote.users.owner.email: must be a plain email"},
 		{"same email", `users: {a: {email: o@example.com, access: [home]}, b: {email: O@example.com, access: [home]}}`, "remote.users.b.email: is also the address of the user a"},
 		{"unknown access", `users: {owner: {email: o@example.com, access: [nope]}}`, "remote.users.owner.access[0]: is not a bundle"},

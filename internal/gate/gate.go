@@ -526,7 +526,7 @@ func (g *Gate) shutdown(parent context.Context) error {
 	// client of theirs does not take the grace from the calls in flight; closing the socket server
 	// also removes the socket file.
 	var sockDone sync.WaitGroup
-	for _, s := range []*upstream.Server{g.sock, g.metricsSrv, g.remoteSrv} {
+	for _, s := range []*upstream.Server{g.sock, g.metricsSrv} {
 		if s == nil {
 			continue
 		}
@@ -538,6 +538,18 @@ func (g *Gate) shutdown(parent context.Context) error {
 	}
 	defer sockDone.Wait()
 	g.drainOnce.Do(func() { close(g.drain) })
+	// The remote listener serves MCP calls too: it drains alongside the listener, and the
+	// servers stop only after both.
+	var remoteDone sync.WaitGroup
+	if g.remoteSrv != nil {
+		remoteDone.Go(func() {
+			g.remoteSrv.Drain(ctx, drainLinger)
+			if err := g.remoteSrv.Shutdown(ctx); err != nil {
+				g.logger.Warn("remote calls still running at shutdown are cut off", "error", err.Error())
+				_ = g.remoteSrv.Close()
+			}
+		})
+	}
 	g.srv.Drain(ctx, drainLinger)
 	if err := g.srv.Shutdown(ctx); err != nil {
 		g.logger.Warn("calls still running at shutdown are cut off", "error", err.Error())
@@ -545,6 +557,7 @@ func (g *Gate) shutdown(parent context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	remoteDone.Wait()
 	g.drainedOnce.Do(func() { close(g.drained) })
 	g.mu.Lock()
 	g.closing = true

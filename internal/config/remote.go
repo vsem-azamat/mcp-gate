@@ -49,7 +49,8 @@ type Remote struct {
 // TLS for Remote.URL.
 type RemoteListen struct {
 	Addr string `yaml:"addr"`
-	// TrustedProxies are the proxies whose X-Forwarded-For is believed in the request log.
+	// TrustedProxies are the proxies whose X-Forwarded-For is believed for the rate limits and
+	// their warnings.
 	TrustedProxies []string `yaml:"trustedProxies"`
 }
 
@@ -337,7 +338,7 @@ func (c *Config) validateRemoteUsers(add func(path, format string, args ...any))
 		if !TokenNameRE.MatchString(name) {
 			add(path, "user names are lower-case letters, digits, '.', '_' and '-', start with a letter or digit and are at most 63 characters")
 		}
-		if c.knownToken(name) {
+		if _, admin := c.Admin.Tokens[name]; admin || c.knownToken(name) {
 			add(path, "has the name of a token; user and token names share policies and audit lines, so they must differ")
 		}
 		u := r.Users[name]

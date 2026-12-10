@@ -478,6 +478,13 @@ func TestRemoteTokens(t *testing.T) {
 		}
 	}
 
+	// A redirect URI named at authorization must be repeated at the exchange.
+	verifier, challenge = pkce()
+	q = rg.authorize(t, clientID, "home", challenge, ownerAccount)
+	if status, out := rg.token(t, url.Values{"grant_type": {"authorization_code"}, "code": {q.Get("code")}, "client_id": {clientID}, "code_verifier": {verifier}}); status != http.StatusBadRequest {
+		t.Fatalf("an exchange without the redirect URI: %d %v", status, out)
+	}
+
 	// Another client replaying a used code cannot revoke what it issued.
 	verifier, challenge = pkce()
 	q = rg.authorize(t, clientID, "home", challenge, ownerAccount)
@@ -594,7 +601,16 @@ func TestRemoteIdentity(t *testing.T) {
 	if status, _ := rg.remoteGet(t, http.MethodPost, "/home/mcp", "Bearer "+str(t, tokens, "access_token"), ""); status != http.StatusUnauthorized {
 		t.Fatalf("the old address's token after the change: %d", status)
 	}
-	rg.signIn(t, "home", testkit.OIDCAccount{Subject: "666", Email: "new-owner@example.com", EmailVerified: true})
+	_, tokens = rg.signIn(t, "home", testkit.OIDCAccount{Subject: "666", Email: "new-owner@example.com", EmailVerified: true})
+
+	// A reload that leaves the user no server of the bundle ends its tokens for it.
+	doc = strings.Replace(doc, "owner: {email: new-owner@example.com, access: [home]}", "owner: {email: new-owner@example.com, access: [shop]}", 1)
+	if err := rg.g.Reload(t.Context(), func() (*config.Config, error) { return parseConfig(t, doc), nil }); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rg.remoteGet(t, http.MethodPost, "/home/mcp", "Bearer "+str(t, tokens, "access_token"), ""); status != http.StatusUnauthorized {
+		t.Fatalf("a token for a bundle the user no longer reaches: %d", status)
+	}
 }
 
 func TestRemoteIsolation(t *testing.T) {
@@ -614,6 +630,9 @@ func TestRemoteIsolation(t *testing.T) {
 	}
 	if status, _, _ := rg.get(t, http.MethodPost, "/lights/mcp", "Bearer "+at); status != http.StatusUnauthorized {
 		t.Errorf("a remote token on the main listener: %d", status)
+	}
+	if status, _ := rg.remoteGet(t, http.MethodGet, "/.well-known/oauth-authorization-server", "", "127.0.0.1"); status != http.StatusOK {
+		t.Errorf("the Host of remote.url without its port: %d", status)
 	}
 	if status, _ := rg.remoteGet(t, http.MethodGet, "/.well-known/oauth-protected-resource/nope/mcp", "", ""); status != http.StatusNotFound {
 		t.Errorf("metadata of an unknown bundle: %d", status)

@@ -69,11 +69,12 @@ func (s *Server) exchangeCode(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_grant")
 		return
 	}
-	if c.client != clientID || f.Get("redirect_uri") != c.redirectURI && f.Get("redirect_uri") != "" ||
+	if got := f.Get("redirect_uri"); c.client != clientID || got != c.redirectURI && (got != "" || c.redirectSent) ||
 		!pkceMatches(f.Get("code_verifier"), c.challenge) {
 		tokenError(w, "invalid_grant")
 		return
 	}
+	s.sweepLocked() // a real code pays for dropping what expired
 	if res := f.Get("resource"); res != "" && res != s.cfg.Remote.URL+"/"+c.bundle+"/mcp" {
 		tokenError(w, "invalid_target")
 		return

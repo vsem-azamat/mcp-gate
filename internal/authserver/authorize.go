@@ -22,13 +22,16 @@ import (
 // is kept by the server, so sign-ins in progress cost it nothing; the cookie named by binding
 // ties both to the browser that asked.
 type request struct {
-	Client      string    `json:"c"`
-	RedirectURI string    `json:"r"`
-	ClientState string    `json:"s,omitempty"`
-	Challenge   string    `json:"p"`
-	Bundle      string    `json:"b"`
-	Binding     string    `json:"k"`
-	Expires     time.Time `json:"e"`
+	Client      string `json:"c"`
+	RedirectURI string `json:"r"`
+	// RedirectSent is whether the authorization request named the redirect URI, which the code
+	// exchange must then repeat (RFC 6749 4.1.3).
+	RedirectSent bool      `json:"rs,omitempty"`
+	ClientState  string    `json:"s,omitempty"`
+	Challenge    string    `json:"p"`
+	Bundle       string    `json:"b"`
+	Binding      string    `json:"k"`
+	Expires      time.Time `json:"e"`
 }
 
 type signin struct {
@@ -41,10 +44,12 @@ type signin struct {
 type code struct {
 	client      string
 	redirectURI string
-	challenge   string
-	bundle      string
-	id          identity
-	expires     time.Time
+	// redirectSent: the exchange must repeat the redirect URI.
+	redirectSent bool
+	challenge    string
+	bundle       string
+	id           identity
+	expires      time.Time
 	// grant is set once the code was exchanged; a second exchange revokes it.
 	grant string
 	used  bool
@@ -174,7 +179,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := request{
-		Client: clientID, RedirectURI: redirectURI, ClientState: clientState, Challenge: q.Get("code_challenge"),
+		Client: clientID, RedirectURI: redirectURI, RedirectSent: q.Get("redirect_uri") != "", ClientState: clientState, Challenge: q.Get("code_challenge"),
 		Bundle: bundle, Binding: s.browserBinding(w, r), Expires: s.now().Add(pendingTTL),
 	}
 	iu, _ := url.Parse(s.issuer())
@@ -305,7 +310,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	c := randomToken()
 	s.mu.Lock()
-	s.codes[digest(c)] = &code{client: p.Client, redirectURI: p.RedirectURI, challenge: p.Challenge, bundle: p.Bundle, id: id, expires: s.now().Add(codeTTL)}
+	s.codes[digest(c)] = &code{client: p.Client, redirectURI: p.RedirectURI, redirectSent: p.RedirectSent, challenge: p.Challenge, bundle: p.Bundle, id: id, expires: s.now().Add(codeTTL)}
 	s.mu.Unlock()
 	s.logger.Info("signed in", "user", id.User, "bundle", p.Bundle)
 	q2 := url.Values{"code": {c}, "iss": {s.issuer()}}

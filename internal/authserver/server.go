@@ -80,7 +80,7 @@ type Server struct {
 	refresh  map[string]string       // refresh digest (current or retired) → grant ID
 	used     map[string]time.Time    // nonces of sign-ins whose provider answer came, until they expire
 	login    *login                  // the provider, discovered on first use
-	loginErr error                   // the last failed discovery, until loginRetry
+	loginErr error                   // the last failed discovery, until retryAt
 	retryAt  time.Time
 }
 
@@ -191,7 +191,7 @@ func (s *Server) issuer() string {
 	return s.cfg.Remote.URL
 }
 
-// bundleOf returns the bundle whose URL is resource.
+// bundleOfLocked returns the bundle whose URL is resource.
 func (s *Server) bundleOfLocked(resource string) (string, bool) {
 	base := s.cfg.Remote.URL + "/"
 	rest, ok := strings.CutPrefix(resource, base)
@@ -243,12 +243,8 @@ func (s *Server) sweepLocked() bool {
 		inUse[g.Client] = true
 	}
 	for id, c := range s.st.Clients {
-		last := c.UsedAt
-		ttl := idleClientTTL
-		if last.IsZero() {
-			last, ttl = c.CreatedAt, unusedClientTTL
-		}
-		if !inUse[id] && now.Sub(last) > ttl {
+		// A stored client signed someone in, so UsedAt is set.
+		if !inUse[id] && now.Sub(c.UsedAt) > idleClientTTL {
 			delete(s.st.Clients, id)
 			changed = true
 		}

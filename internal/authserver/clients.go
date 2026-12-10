@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,15 +76,6 @@ func (s *Server) clientInfo(ctx context.Context, clientID string) (*clientInfo, 
 		return nil, errors.New("the client is not registered")
 	}
 	return &clientInfo{Name: c.Name, RedirectURIs: slices.Clone(c.RedirectURIs)}, nil
-}
-
-// clientRedirectURIs returns the redirect URIs of a client.
-func (s *Server) clientRedirectURIs(ctx context.Context, clientID string) ([]string, error) {
-	info, err := s.clientInfo(ctx, clientID)
-	if err != nil {
-		return nil, err
-	}
-	return info.RedirectURIs, nil
 }
 
 // fetchCIMD reads a client ID metadata document: https only, no redirects, bounded in time and
@@ -154,8 +146,8 @@ type registration struct {
 // register handles POST /oauth/register.
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if !s.allow(r, limitRegister) {
-		w.Header().Set("Retry-After", "600")
-		registrationError(w, "invalid_client_metadata", "too many registrations from this address; try later")
+		w.Header().Set("Retry-After", strconv.Itoa(int(limitRegister.every/time.Second)))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down", "error_description": "too many registrations from this address; try later"})
 		return
 	}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {

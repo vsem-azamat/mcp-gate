@@ -23,7 +23,7 @@ func remoteRouteKey(bundle string) string { return "remote:" + bundle }
 // remoteHost returns the host of remote.url, as the Host check takes it.
 func remoteHost(r *config.Remote) string {
 	u, _ := url.Parse(r.URL) // validated
-	return u.Host
+	return u.Hostname()      // AllowHosts accepts it with any port
 }
 
 // buildRemote makes the handler of the remote listener for sn: the authorization server's
