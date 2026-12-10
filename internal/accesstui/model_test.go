@@ -238,8 +238,8 @@ func TestSaveNoAnswerKeepsFile(t *testing.T) {
 	b.reload = fmt.Errorf("%w: EOF", control.ErrNoAnswer)
 	m := start(t, b)
 	press(m, "down", "tab", "space", "s", "y")
-	if len(b.saved) != 1 || len(b.restored) != 0 || m.mode != modeMessage || !strings.Contains(strings.Join(m.message, " "), "stays in place") {
-		t.Errorf("saved %d restored %d message %q", len(b.saved), len(b.restored), m.message)
+	if len(b.saved) != 1 || len(b.restored) != 0 || m.ed.Dirty() || !strings.Contains(m.status, "did not answer") {
+		t.Errorf("saved %d restored %d dirty %v status %q", len(b.saved), len(b.restored), m.ed.Dirty(), m.status)
 	}
 }
 

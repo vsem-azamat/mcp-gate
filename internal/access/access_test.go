@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -554,5 +555,22 @@ func TestBackupNameTaken(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(s.Backup); string(got) != "b\n" {
 		t.Errorf("second backup holds %q", got)
+	}
+}
+
+func TestBundleVariableLocksUser(t *testing.T) {
+	t.Parallel()
+	doc := strings.Replace(commented, "all: {servers: [lights, bills, shop]}", `all: {servers: [lights, bills, "${MORE}"]}`, 1)
+	st, err := ReadState([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, u := range st.Users {
+		if slices.Contains(u.Access, "all") != u.Locked {
+			t.Errorf("%s: locked %v, access %v", name, u.Locked, u.Access)
+		}
+	}
+	if slices.Contains(st.BundleServers(), "${MORE}") {
+		t.Error("a variable is listed as a server")
 	}
 }

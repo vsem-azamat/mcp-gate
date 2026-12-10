@@ -51,14 +51,16 @@ func Render(data []byte, orig, cur *State) ([]byte, error) {
 	if err := sameUsers(back, cur); err != nil {
 		return nil, fmt.Errorf("the edited file does not read back as edited: %w", err)
 	}
-	if err := sameElsewhere(data, out); err != nil {
+	users := slices.Collect(maps.Keys(orig.Users))
+	users = append(users, slices.Collect(maps.Keys(cur.Users))...)
+	if err := sameElsewhere(data, out, users); err != nil {
 		return nil, fmt.Errorf("the edited file does not read back as edited: %w", err)
 	}
 	return out, nil
 }
 
-// sameElsewhere checks that two config files hold the same outside the users and policies.
-func sameElsewhere(a, b []byte) error {
+// sameElsewhere checks that two config files hold the same outside the users and their policies.
+func sameElsewhere(a, b []byte, users []string) error {
 	var va, vb map[string]any
 	if err := yaml.Unmarshal(a, &va); err != nil {
 		return err
@@ -67,7 +69,16 @@ func sameElsewhere(a, b []byte) error {
 		return err
 	}
 	for _, v := range []map[string]any{va, vb} {
-		delete(v, "policies")
+		if p, ok := v["policies"].(map[string]any); ok {
+			for _, u := range users {
+				delete(p, u)
+			}
+			if len(p) == 0 {
+				delete(v, "policies")
+			}
+		} else if v["policies"] == nil {
+			delete(v, "policies")
+		}
 		if r, ok := v["remote"].(map[string]any); ok {
 			delete(r, "users")
 		}

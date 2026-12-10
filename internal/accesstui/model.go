@@ -117,8 +117,10 @@ type (
 		backup   string
 		warnings []string
 		noGate   bool
-		err      error
-		stage    string
+		// unknown is set when the gate took the reload but its answer was lost.
+		unknown error
+		err     error
+		stage   string
 	}
 )
 
@@ -486,7 +488,7 @@ func (m *Model) save(data []byte) tea.Cmd {
 				return savedMsg{data: data, backup: saved.Backup, warnings: warnings, noGate: true}
 			case errors.Is(err, control.ErrNoAnswer):
 				// The reload may have applied the file: it stays, and the log tells.
-				return savedMsg{err: fmt.Errorf("%w; the new file stays in place (backup %s): see the gate's log", err, saved.Backup), stage: "reload"}
+				return savedMsg{data: data, backup: saved.Backup, unknown: err}
 			}
 			if rerr := m.backend.Restore(saved, data, old); rerr != nil {
 				return savedMsg{err: fmt.Errorf("%w; restoring the previous file failed too: %w", err, rerr), stage: "reload"}
@@ -520,6 +522,10 @@ func (m *Model) saved(msg savedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.data, m.ed = msg.data, access.NewEditor(st)
+	if msg.unknown != nil {
+		m.setStatus(true, "Saved (backup %s), but the gate's reload did not answer (%s): see its log.", clean(msg.backup), clean(oneLine(msg.unknown.Error())))
+		return m, nil
+	}
 	if msg.noGate {
 		m.setStatus(true, "Saved (backup %s), but the gate is not reachable: it applies the file when it starts or reloads.", clean(msg.backup))
 		return m, nil

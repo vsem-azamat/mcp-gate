@@ -66,6 +66,10 @@ func (b accessBackend) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if served == "" {
+		// A gate older than the control socket's config field: it reloaded its own file.
+		return nil
+	}
 	if !sameFile(served, b.path) {
 		return fmt.Errorf("the gate serves %s, not %s; nothing it serves changed", served, b.path)
 	}

@@ -24,7 +24,7 @@ The UI SHALL work in a terminal of 80 by 24 characters or more without a mouse: 
 
 ### Requirement: Users
 
-The users pane SHALL list the users of `remote.users` by name with their address. Adding a user SHALL ask for a name and an email address and refuse, before anything is written, a name that is not a valid user name, that a user or a token already has, and an address that config validation would refuse or that another user has. A new user SHALL reach nothing until servers are ticked for it, and SHALL NOT be saved before it reaches at least one server. Removing a user SHALL remove its `remote.users` entry and its `policies` entry; a user removed since the last save SHALL NOT be added again before a save. A user whose `access` or tool policies name a `${VAR}` SHALL NOT be edited, since what the gate expands it to is not known; it can be removed.
+The users pane SHALL list the users of `remote.users` by name with their address. Adding a user SHALL ask for a name and an email address and refuse, before anything is written, a name that is not a valid user name, that a user or a token already has, and an address that config validation would refuse or that another user has. A new user SHALL reach nothing until servers are ticked for it, and SHALL NOT be saved before it reaches at least one server. Removing a user SHALL remove its `remote.users` entry and its `policies` entry; a user removed since the last save SHALL NOT be added again before a save. A user whose `access`, a bundle in it, or tool policies name a `${VAR}` SHALL NOT be edited, since what the gate expands it to is not known; it can be removed.
 
 #### Scenario: Invalid address
 

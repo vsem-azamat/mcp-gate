@@ -124,6 +124,7 @@ func (s *State) UserNames() []string {
 func (s *State) BundleServers() []string {
 	set := map[string]bool{}
 	for _, servers := range s.Bundles {
+		servers = slices.DeleteFunc(slices.Clone(servers), hasVar)
 		for _, srv := range servers {
 			set[srv] = true
 		}
@@ -231,7 +232,7 @@ func ReadState(data []byte) (*State, error) {
 		user := &User{Tools: map[string]*ToolFilter{}, Other: map[string]bool{}}
 		if u != nil {
 			user.Email, user.Access = unescape(u.Email), slices.Clone(u.Access)
-			user.Locked = anyVar(u.Access)
+			user.Locked = anyVar(u.Access) || slices.ContainsFunc(u.Access, func(a string) bool { return anyVar(s.Bundles[a]) })
 		}
 		if p := v.Policies[name]; p != nil {
 			for srv, sp := range p.Servers {
