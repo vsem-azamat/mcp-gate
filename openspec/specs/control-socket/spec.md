@@ -17,7 +17,7 @@ With a state directory, the gate SHALL listen on `control.sock` in it, created w
 
 ### Requirement: Peers
 
-Every request SHALL be authorized by the peer credentials the kernel reports for the connection (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS). A peer SHALL be served when its user is the gate's user and, on Linux, it is neither the gate nor one of its descendants (the walk up the process tree of the escrow socket, failing closed), or when its user is root and the gate does not run as root. Any other peer, and every peer where the system does not report credentials, SHALL get 403 and nothing else, so that a stdio server, which runs as the gate's user inside its tree, cannot use the socket.
+Every request SHALL be authorized by the peer credentials the kernel reports for the connection (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS). A peer SHALL be served when its user is the gate's user and, on Linux, it is neither the gate nor one of its descendants (the walk up the process tree of the escrow socket, failing closed), or when its user is root and the gate does not run as root. Any other peer, and every peer where the system does not report credentials, SHALL get 403 and nothing else, so that a stdio server, which runs as the gate's user inside its tree, cannot use the socket directly. As on the escrow socket, the tree check is not a boundary against the gate's user, whose processes can leave the tree; the socket SHALL therefore offer that user nothing it cannot do through the config file, SIGHUP and the state directory: no secret, token or token digest, and no value the config takes from the environment.
 
 #### Scenario: A stdio server is refused
 
