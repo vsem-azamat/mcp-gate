@@ -308,8 +308,14 @@ type Change struct {
 func Changes(orig, cur *State) []Change {
 	var out []Change
 	for _, name := range slices.Sorted(maps.Keys(cur.Bundles)) {
-		if added := appended(orig.Bundles[name], cur.Bundles[name]); len(added) > 0 {
-			out = append(out, Change{"bundle " + name, "add " + strings.Join(added, ", ")})
+		for _, srv := range appended(orig.Bundles[name], cur.Bundles[name]) {
+			var who []string
+			for _, u := range cur.UserNames() {
+				if cur.Reaches(u, srv) {
+					who = append(who, u)
+				}
+			}
+			out = append(out, Change{"bundle " + name, fmt.Sprintf("add %s, reached by %s", srv, strings.Join(who, ", "))})
 		}
 	}
 	names := map[string]bool{}

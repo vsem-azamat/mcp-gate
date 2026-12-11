@@ -148,8 +148,51 @@ func TestChangesNameBundle(t *testing.T) {
 	for _, c := range Changes(e.Orig, e.Cur) {
 		b.WriteString(c.User + ": " + c.Text + "\n")
 	}
-	want := "bundle all: add notes\nguest: access [all] -> [bills, lights]\nowner: access [lights] -> [lights, notes]\n"
+	want := "bundle all: add notes, reached by owner\nguest: access [all] -> [bills, lights]\nowner: access [lights] -> [lights, notes]\n"
 	if b.String() != want {
 		t.Errorf("changes:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// refused checks that ticking server for user is refused and leaves the editor as it was.
+func refused(t *testing.T, doc, user, server string, want error) {
+	t.Helper()
+	st, err := ReadState([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEditor(st)
+	if err := e.SetReach(user, server, true); !errors.Is(err, want) {
+		t.Errorf("ticking %s for %s = %v, want %v", server, user, err, want)
+	}
+	if e.Dirty() || !slices.Equal(e.Cur.Bundles["all"], e.Orig.Bundles["all"]) {
+		t.Errorf("a refused tick changed the state: %+v", Changes(e.Orig, e.Cur))
+	}
+}
+
+func TestOtherUserNamingTheServer(t *testing.T) {
+	t.Parallel()
+	direct := strings.Replace(blockBundle, "  users:\n", "  users:\n    eve:\n      email: eve@example.com\n      access: [lights, notes]\n", 1)
+	refused(t, direct, "owner", "notes", ErrBundleByHand)
+	locked := direct + "policies:\n  eve:\n    servers:\n      lights: {tools: {allow: [\"${T}\"]}}\n"
+	refused(t, locked, "owner", "notes", ErrBundleByHand)
+}
+
+func TestUserReachingNoBundleServer(t *testing.T) {
+	t.Parallel()
+	// eve reaches only a server outside the bundles, which validation only warns about.
+	doc := strings.Replace(blockBundle, "  users:\n", "  users:\n    eve:\n      email: eve@example.com\n      access: [open]\n", 1)
+	var cur *State
+	edit(t, doc, func(e *Editor) {
+		if err := e.SetReach("owner", "bills", true); err != nil {
+			t.Fatalf("ticking bills for owner = %v", err)
+		}
+		if err := e.SetReach("owner", "notes", true); err != nil {
+			t.Fatalf("ticking notes for owner = %v", err)
+		}
+		cur = e.Cur
+	})
+	if got := cur.Users["eve"].Access; !slices.Equal(got, []string{"open"}) {
+		t.Errorf("eve's access = %v, want [open]", got)
 	}
 }

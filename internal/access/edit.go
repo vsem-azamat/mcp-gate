@@ -3,6 +3,7 @@ package access
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -59,8 +60,18 @@ func (e *Editor) SetReach(user, server string, on bool) error {
 	if e.Cur.Reaches(user, server) == on {
 		return nil
 	}
+	// The edit applies whole or not at all.
+	saved := e.Cur.Clone()
+	if err := e.setReach(user, server, on); err != nil {
+		e.Cur = saved
+		return err
+	}
+	return nil
+}
+
+func (e *Editor) setReach(user, server string, on bool) error {
 	reach := e.reachAll()
-	bundles := e.Cur.cloneBundles()
+	before := e.Cur.cloneBundles()
 	if on && !slices.Contains(e.Cur.BundleServers(), server) {
 		bundle, err := e.bundleFor(server)
 		if err != nil {
@@ -72,11 +83,10 @@ func (e *Editor) SetReach(user, server string, on bool) error {
 	e.tidyBundles(reach)
 	access, err := e.accessFor(user, reach[user])
 	if err != nil {
-		e.Cur.Bundles = bundles
 		return err
 	}
 	e.Cur.Users[user].Access = access
-	return e.rewriteOthers(user, reach)
+	return e.rewriteOthers(user, reach, before)
 }
 
 // reachAll returns the servers of the bundles each editable user reaches.
@@ -114,8 +124,11 @@ func (e *Editor) bundleFor(server string) (string, error) {
 		return "", fmt.Errorf("the bundle %s names a ${VAR}: %w", bundle, ErrBundleByHand)
 	}
 	for _, name := range e.Cur.UserNames() {
+		if slices.Contains(e.Cur.Users[name].Access, server) {
+			return "", fmt.Errorf("the user %s names %s in its access, so would reach it through the bundle %s too: %w", name, server, bundle, ErrBundleByHand)
+		}
 		if u := e.Cur.Users[name]; u.Locked && (slices.Contains(u.Access, bundle) || anyVar(u.Access)) {
-			return "", fmt.Errorf("the user %s, whose access names a ${VAR}, may reach the bundle %s: %w", name, bundle, ErrBundleByHand)
+			return "", fmt.Errorf("the user %s, which cannot be edited here, would reach %s through the bundle %s: %w", name, server, bundle, ErrBundleByHand)
 		}
 	}
 	return bundle, nil
@@ -140,13 +153,36 @@ func (e *Editor) tidyBundles(reach map[string]map[string]bool) {
 	}
 }
 
-// rewriteOthers rewrites the access of the editable users but one for what they reach, after a
-// bundle changed.
-func (e *Editor) rewriteOthers(user string, reach map[string]map[string]bool) error {
-	for name, want := range reach {
-		if name == user || len(e.Cur.Users[name].Access) == 0 {
+// rewriteOthers rewrites, for what they reached, the access of the editable users but one whose
+// access names a bundle that differs from before, now or when the file was read.
+func (e *Editor) rewriteOthers(user string, reach map[string]map[string]bool, before map[string][]string) error {
+	var changed []string
+	for b, servers := range e.Cur.Bundles {
+		if !slices.Equal(servers, before[b]) {
+			changed = append(changed, b)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	names := map[string]bool{}
+	for name := range reach {
+		u := e.Cur.Users[name]
+		if name == user || len(u.Access) == 0 {
 			continue
 		}
+		var orig []string
+		if o := e.Orig.Users[name]; o != nil {
+			orig = o.Access
+		}
+		for _, b := range changed {
+			if slices.Contains(u.Access, b) || slices.Contains(orig, b) {
+				names[name] = true
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		want := reach[name]
 		access, err := e.accessFor(name, want)
 		if err != nil {
 			return err
@@ -325,10 +361,11 @@ func (e *Editor) AddUser(name, email string) error {
 func (e *Editor) RemoveUser(name string) {
 	delete(e.Cur.Users, name)
 	reach := e.reachAll()
-	before := e.Cur.BundleServers()
+	saved, before := e.Cur.Clone(), e.Cur.cloneBundles()
 	e.tidyBundles(reach)
-	if !slices.Equal(before, e.Cur.BundleServers()) {
-		_ = e.rewriteOthers("", reach) // what each reaches stays, so no list ends up empty
+	if err := e.rewriteOthers("", reach, before); err != nil {
+		// Keep the bundles and lists as they were; the user is still removed.
+		e.Cur = saved
 	}
 }
 

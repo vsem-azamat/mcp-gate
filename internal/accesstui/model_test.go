@@ -453,7 +453,7 @@ func TestServerOutsideBundle(t *testing.T) {
 		lines.WriteString(c.User + ": " + c.Text + "\n")
 	}
 	text := lines.String()
-	want := "bundle home: add notes\nguest: access [lights] -> [lights, notes]\nowner: access [home] -> [bills, lights]\n"
+	want := "bundle home: add notes, reached by guest\nguest: access [lights] -> [lights, notes]\nowner: access [home] -> [bills, lights]\n"
 	if m.mode != modeConfirmSave || text != want {
 		t.Fatalf("save confirmation: mode %v, changes:\n%s", m.mode, text)
 	}
