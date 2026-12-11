@@ -43,25 +43,122 @@ func (e *Editor) editable(user string) (*User, error) {
 // ErrLastServer is returned when a user would be left reaching no server.
 var ErrLastServer = errors.New("a user needs at least one server; remove the user instead")
 
-// SetReach makes a user reach a server of a bundle, or not. The user's access is rewritten from
-// the list it had when the file was read: its bundles whose servers are all reached stay, its
-// servers that are reached or in no bundle stay, in their order, and the reached servers they
-// do not cover are added by name, sorted.
+// ErrBundleByHand is returned for a server in no bundle that cannot be added to one here.
+var ErrBundleByHand = errors.New("add this server to a bundle in the config by hand")
+
+// SetReach makes a user reach a server, or not. The user's access is rewritten from the list it
+// had when the file was read: its bundles whose servers are all reached stay, its servers that
+// are reached or in no bundle stay, in their order, and the reached servers they do not cover
+// are added by name, sorted. A server in no bundle is first added to the only bundle, without
+// changing what the other users reach; one added since the file was read is taken out again
+// when no user reaches it.
 func (e *Editor) SetReach(user, server string, on bool) error {
-	u, err := e.editable(user)
-	if err != nil {
+	if _, err := e.editable(user); err != nil {
 		return err
 	}
 	if e.Cur.Reaches(user, server) == on {
 		return nil
 	}
-	want := map[string]bool{}
-	for _, srv := range e.Cur.BundleServers() {
-		if e.Cur.Reaches(user, srv) {
-			want[srv] = true
+	reach := e.reachAll()
+	bundles := e.Cur.cloneBundles()
+	if on && !slices.Contains(e.Cur.BundleServers(), server) {
+		bundle, err := e.bundleFor(server)
+		if err != nil {
+			return err
+		}
+		e.Cur.Bundles[bundle] = append(e.Cur.Bundles[bundle], server)
+	}
+	reach[user][server] = on
+	e.tidyBundles(reach)
+	access, err := e.accessFor(user, reach[user])
+	if err != nil {
+		e.Cur.Bundles = bundles
+		return err
+	}
+	e.Cur.Users[user].Access = access
+	return e.rewriteOthers(user, reach)
+}
+
+// reachAll returns the servers of the bundles each editable user reaches.
+func (e *Editor) reachAll() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	for name, u := range e.Cur.Users {
+		if u.Locked {
+			continue
+		}
+		want := map[string]bool{}
+		for _, srv := range e.Cur.BundleServers() {
+			if e.Cur.Reaches(name, srv) {
+				want[srv] = true
+			}
+		}
+		out[name] = want
+	}
+	return out
+}
+
+// bundleFor returns the bundle a server in no bundle is added to: the only one, when no user
+// that cannot be edited here may reach it.
+func (e *Editor) bundleFor(server string) (string, error) {
+	if !slices.Contains(e.Cur.OutsideServers(), server) {
+		return "", fmt.Errorf("%s cannot be in a bundle", server)
+	}
+	if len(e.Cur.Bundles) != 1 {
+		return "", fmt.Errorf("the config has %d bundles, so which one gets %s is not known: %w", len(e.Cur.Bundles), server, ErrBundleByHand)
+	}
+	var bundle string
+	for b := range e.Cur.Bundles {
+		bundle = b
+	}
+	if anyVar(e.Cur.Bundles[bundle]) {
+		return "", fmt.Errorf("the bundle %s names a ${VAR}: %w", bundle, ErrBundleByHand)
+	}
+	for _, name := range e.Cur.UserNames() {
+		if u := e.Cur.Users[name]; u.Locked && (slices.Contains(u.Access, bundle) || anyVar(u.Access)) {
+			return "", fmt.Errorf("the user %s, whose access names a ${VAR}, may reach the bundle %s: %w", name, bundle, ErrBundleByHand)
 		}
 	}
-	want[server] = on
+	return bundle, nil
+}
+
+// tidyBundles takes out of the bundles the servers added since the file was read that no user
+// reaches.
+func (e *Editor) tidyBundles(reach map[string]map[string]bool) {
+	for b, servers := range e.Cur.Bundles {
+		orig := e.Orig.Bundles[b]
+		e.Cur.Bundles[b] = slices.DeleteFunc(servers, func(srv string) bool {
+			if slices.Contains(orig, srv) {
+				return false
+			}
+			for _, want := range reach {
+				if want[srv] {
+					return false
+				}
+			}
+			return true
+		})
+	}
+}
+
+// rewriteOthers rewrites the access of the editable users but one for what they reach, after a
+// bundle changed.
+func (e *Editor) rewriteOthers(user string, reach map[string]map[string]bool) error {
+	for name, want := range reach {
+		if name == user || len(e.Cur.Users[name].Access) == 0 {
+			continue
+		}
+		access, err := e.accessFor(name, want)
+		if err != nil {
+			return err
+		}
+		e.Cur.Users[name].Access = access
+	}
+	return nil
+}
+
+// accessFor returns the access list of a user that reaches the servers of want, written from the
+// list the user had when the file was read.
+func (e *Editor) accessFor(user string, want map[string]bool) ([]string, error) {
 	var base []string
 	if o := e.Orig.Users[user]; o != nil {
 		base = o.Access
@@ -93,7 +190,7 @@ func (e *Editor) SetReach(user, server string, on bool) error {
 	}
 	var added []string
 	for srv, ok := range want {
-		if ok && !covered[srv] {
+		if ok && inBundle[srv] && !covered[srv] {
 			added = append(added, srv)
 		}
 	}
@@ -104,10 +201,9 @@ func (e *Editor) SetReach(user, server string, on bool) error {
 		reaches = reaches || inBundle[a] || len(e.Cur.Bundles[a]) > 0
 	}
 	if !reaches {
-		return ErrLastServer
+		return nil, ErrLastServer
 	}
-	u.Access = access
-	return nil
+	return access, nil
 }
 
 // Tools returns a user's tool policy on a server; nil lets every tool through.
@@ -224,9 +320,16 @@ func (e *Editor) AddUser(name, email string) error {
 	return nil
 }
 
-// RemoveUser removes a user and its policy.
+// RemoveUser removes a user and its policy, and takes out of the bundles the servers added
+// since the file was read that no user reaches any more.
 func (e *Editor) RemoveUser(name string) {
 	delete(e.Cur.Users, name)
+	reach := e.reachAll()
+	before := e.Cur.BundleServers()
+	e.tidyBundles(reach)
+	if !slices.Equal(before, e.Cur.BundleServers()) {
+		_ = e.rewriteOthers("", reach) // what each reaches stays, so no list ends up empty
+	}
 }
 
 // Incomplete returns the users that reach no server, which cannot be saved.

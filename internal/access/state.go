@@ -29,6 +29,8 @@ type State struct {
 	Disabled map[string]bool
 	// Servers are the servers the config defines.
 	Servers map[string]bool
+	// Public are the servers with auth.public set, which a bundle cannot hold.
+	Public map[string]bool
 	// Tokens are the names of the tokens of auth.tokens, admin.tokens and the servers'
 	// auth.tokens, which a user name may not take.
 	Tokens map[string]bool
@@ -104,13 +106,21 @@ func (f *ToolFilter) String() string {
 
 // Clone returns a deep copy.
 func (s *State) Clone() *State {
-	out := &State{Bundles: s.Bundles, Disabled: s.Disabled, Servers: s.Servers, Tokens: s.Tokens, Users: map[string]*User{}}
+	out := &State{Bundles: s.cloneBundles(), Disabled: s.Disabled, Servers: s.Servers, Public: s.Public, Tokens: s.Tokens, Users: map[string]*User{}}
 	for name, u := range s.Users {
 		c := &User{Email: u.Email, Access: slices.Clone(u.Access), Tools: map[string]*ToolFilter{}, Other: maps.Clone(u.Other), Locked: u.Locked}
 		for srv, f := range u.Tools {
 			c.Tools[srv] = f.clone()
 		}
 		out.Users[name] = c
+	}
+	return out
+}
+
+func (s *State) cloneBundles() map[string][]string {
+	out := make(map[string][]string, len(s.Bundles))
+	for name, servers := range s.Bundles {
+		out[name] = slices.Clone(servers)
 	}
 	return out
 }
@@ -130,6 +140,23 @@ func (s *State) BundleServers() []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(set))
+}
+
+// OutsideServers returns the servers of the config that are in no bundle but that config
+// validation takes in one, sorted.
+func (s *State) OutsideServers() []string {
+	in := map[string]bool{}
+	for _, srv := range s.BundleServers() {
+		in[srv] = true
+	}
+	var out []string
+	for srv := range s.Servers {
+		if !in[srv] && config.BundleServerName(srv) == "" && !s.Public[srv] {
+			out = append(out, srv)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Reaches reports whether a user's access names the server or a bundle that holds it.
@@ -180,8 +207,11 @@ type remoteView struct {
 }
 
 type serverView struct {
-	Disabled bool       `yaml:"disabled"`
-	Auth     tokensView `yaml:"auth"`
+	Disabled bool `yaml:"disabled"`
+	Auth     struct {
+		Tokens map[string]yaml.Node `yaml:"tokens"`
+		Public bool                 `yaml:"public"`
+	} `yaml:"auth"`
 }
 
 // ErrNoRemote is returned for a config without remote.
@@ -207,7 +237,7 @@ func ReadState(data []byte) (*State, error) {
 	if v.Remote == nil {
 		return nil, ErrNoRemote
 	}
-	s := &State{Bundles: map[string][]string{}, Disabled: map[string]bool{}, Servers: map[string]bool{}, Tokens: map[string]bool{}, Users: map[string]*User{}}
+	s := &State{Bundles: map[string][]string{}, Disabled: map[string]bool{}, Servers: map[string]bool{}, Public: map[string]bool{}, Tokens: map[string]bool{}, Users: map[string]*User{}}
 	for name, b := range v.Remote.Bundles {
 		if b != nil {
 			s.Bundles[name] = b.Servers
@@ -216,7 +246,7 @@ func ReadState(data []byte) (*State, error) {
 	for name, srv := range v.Servers {
 		s.Servers[name] = true
 		if srv != nil {
-			s.Disabled[name] = srv.Disabled
+			s.Disabled[name], s.Public[name] = srv.Disabled, srv.Auth.Public
 			for t := range srv.Auth.Tokens {
 				s.Tokens[t] = true
 			}
@@ -268,14 +298,20 @@ func unescapeAll(list []string) []string {
 	return out
 }
 
-// Change is one line of the summary of the edits.
+// Change is one line of the summary of the edits: User is the user it is about, or "bundle
+// <name>" for a bundle.
 type Change struct {
 	User, Text string
 }
 
-// Changes summarizes what differs from orig to cur, one line per user and server.
+// Changes summarizes what differs from orig to cur, one line per bundle, user and server.
 func Changes(orig, cur *State) []Change {
 	var out []Change
+	for _, name := range slices.Sorted(maps.Keys(cur.Bundles)) {
+		if added := appended(orig.Bundles[name], cur.Bundles[name]); len(added) > 0 {
+			out = append(out, Change{"bundle " + name, "add " + strings.Join(added, ", ")})
+		}
+	}
 	names := map[string]bool{}
 	for n := range orig.Users {
 		names[n] = true
@@ -315,4 +351,13 @@ func Changes(orig, cur *State) []Change {
 		}
 	}
 	return out
+}
+
+// appended returns the servers cur holds after those of orig; the edits only add servers at the
+// end of a bundle, and take out only those they added.
+func appended(orig, cur []string) []string {
+	if len(cur) <= len(orig) {
+		return nil
+	}
+	return cur[len(orig):]
 }

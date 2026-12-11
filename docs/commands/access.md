@@ -28,7 +28,7 @@ It needs no secrets: it reads the config without expanding `${VAR}`, and asks th
 | Pane | Shows | Keys |
 | --- | --- | --- |
 | Users | `remote.users`, with how many bundle servers each reaches; the detail line shows the address and `access` | `a` add (name and address, checked as `mcp-gate check` checks them), `x` remove (also removes `policies.<user>`; save before adding the same name again) |
-| Servers | every server of every bundle, `[x]` when the user reaches it, `off` when disabled, and the tools the user may call out of those the gate lists | `space` toggles whether the user reaches the server |
+| Servers | every server of every bundle and every server in no bundle that a bundle could hold (`no bundle`), `[x]` when the user reaches it, `off` when disabled, and the tools the user may call out of those the gate lists | `space` toggles whether the user reaches the server |
 | Tools | the tools the gate lists for the server: `read` (`readOnlyHint`), `write` (annotated, not read-only) or `?` (no annotations), and names the policy allows that the server does not list; the detail line shows the description | `space` toggle, `a` all listed, `r` only the read-only ones, `n` none, `c` clear the policy |
 
 `tab` and the arrow keys move between panes, `s` saves, `g` opens the sign-ins, `R` reads the tool lists again, `q` quits (asking first when there are unsaved changes). Names, descriptions, addresses and client names are shown with control and invisible characters escaped as `\u{XXXX}`, as [`toolpins diff`](toolpins.md#diff) does, so a tool description cannot drive the terminal.
@@ -36,14 +36,15 @@ It needs no secrets: it reads the config without expanding `${VAR}`, and asks th
 ## How edits map to the config
 
 - **Servers**: a user reaches a server when `access` names it or a bundle that holds it. A toggle rewrites `access` from the list it had when the UI opened: bundles whose servers are all still reached stay, servers stay or go, and servers not covered are added by name. Unticking one server of `[home]` gives `[lights]`; ticking it again gives `[home]` back. A user must reach at least one server; to take everything away, remove the user.
+- **Servers in no bundle**: ticking one adds it to the end of the config's only bundle, and the other users keep reaching what they reached: a user whose `access` names the bundle gets its other servers by name instead. In a block list the server is one new line after the last item, so the comments of the others stay. When no user reaches it any more, it leaves the bundle again and the other users get their lists back. With several bundles, a bundle that names a `${VAR}`, or a user that cannot be edited here (see Variables) whose `access` names the bundle or a variable, the tick is refused: add the server to a bundle by hand.
 - **Tools**: a toggle or a preset writes `policies.<user>.servers.<server>.tools` as an `allow` list of the ticked names, so that a tool the server adds later is not ticked. A toggle keeps allowed names the server does not list now (they show as `not listed`); `r` and `a` write only listed names. With nothing ticked it writes `tools: none`: never `allow: []`, which on a server's own filter means every tool and which a policy refuses. `c` removes the `tools` filter, so every tool, now and later, is let through; a server entry left without filters, and a user's policy left without servers, are removed. `prompts` and `resources` filters are kept as they are. A `deny` list becomes the equivalent `allow` list on the first toggle. `a` and `r` need the gate's list of the server's tools, and are refused without it.
 - **Variables**: a user whose `access`, a bundle in it, or tool policies name a `${VAR}` cannot be edited here, since what the gate expands it to is not known; edit it by hand.
 
 ## Save
 
-`s` lists the changes, one line per user and server, and `y` confirms. Then:
+`s` lists the changes, one line per bundle, user and server, and `y` confirms. Then:
 
-1. The new file is built from the one read: only the edited entries are written anew, in the style (block or flow) they had, and every other line, comment and blank line stays byte for byte. Entries under a YAML anchor or merge key are refused; edit those by hand.
+1. The new file is built from the one read: only the edited entries (and new lines of a bundle's block list) are written anew, in the style (block or flow) they had, and every other line, comment and blank line stays byte for byte. Entries under a YAML anchor or merge key are refused; edit those by hand.
 2. It is checked as [`check`](check.md) checks it, by the running gate with its own environment; when the gate is not reachable, here with this shell's environment, which usually lacks the secrets of `gate.env`, so start the gate first. A file that fails is not written and the error is shown whole.
 3. When the file on disk changed since the UI read it, nothing is written: quit and open it again. A file that mixes CRLF and LF line ends is refused too, and so, for root, is a directory that another user owns or may write (such as a group-writable `/etc/mcp-gate`).
 4. The previous file is copied to `<file>.bak-<UTC time>` with its mode, and the new one written to a temporary file in the same directory, with the previous mode and owner, synced and renamed over it. A symlink is followed.

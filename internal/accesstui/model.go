@@ -563,8 +563,13 @@ func clamp(i, n int) int {
 	return min(max(i, 0), n-1)
 }
 
-func (m *Model) users() []string   { return m.ed.Cur.UserNames() }
-func (m *Model) servers() []string { return m.ed.Cur.BundleServers() }
+func (m *Model) users() []string { return m.ed.Cur.UserNames() }
+
+// servers are the rows of the servers pane: the servers of the bundles and those that could
+// join one, sorted, so that a server keeps its row when ticking adds it to a bundle.
+func (m *Model) servers() []string {
+	return slices.Sorted(slices.Values(append(m.ed.Cur.BundleServers(), m.ed.Cur.OutsideServers()...)))
+}
 
 func (m *Model) currentUser() string {
 	u := m.users()

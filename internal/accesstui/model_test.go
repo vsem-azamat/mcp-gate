@@ -30,6 +30,7 @@ remote:
 servers:
   lights: {http: {url: https://lights.example.com/mcp}}
   bills: {http: {url: https://bills.example.com/mcp}}
+  notes: {http: {url: https://notes.example.com/mcp}}
 `
 
 type fakeBackend struct {
@@ -427,5 +428,37 @@ func TestViewFitsAndIsClean(t *testing.T) {
 				t.Errorf("%dx%d: %q not shown:\n%s", size[0], size[1], want, plain)
 			}
 		}
+	}
+}
+
+func TestServerOutsideBundle(t *testing.T) {
+	t.Parallel()
+	b := newBackend()
+	m := start(t, b)
+	if got := strings.Join(m.servers(), ","); got != "bills,lights,notes" {
+		t.Fatalf("server rows = %s", got)
+	}
+	// guest (first user) ticks notes (third server), which is in no bundle.
+	press(m, "tab", "down", "down")
+	if v := ansi.Strip(m.render()); !strings.Contains(v, "no bundle") || !strings.Contains(v, "notes · in no bundle") {
+		t.Errorf("notes is not marked as outside the bundles:\n%s", v)
+	}
+	press(m, "space")
+	if !m.ed.Cur.Reaches("guest", "notes") || m.ed.Cur.Reaches("owner", "notes") {
+		t.Fatal("only guest should reach notes")
+	}
+	press(m, "s")
+	var lines strings.Builder
+	for _, c := range m.changes {
+		lines.WriteString(c.User + ": " + c.Text + "\n")
+	}
+	text := lines.String()
+	want := "bundle home: add notes\nguest: access [lights] -> [lights, notes]\nowner: access [home] -> [bills, lights]\n"
+	if m.mode != modeConfirmSave || text != want {
+		t.Fatalf("save confirmation: mode %v, changes:\n%s", m.mode, text)
+	}
+	press(m, "y")
+	if len(b.saved) != 1 || !strings.Contains(string(b.saved[0]), "    home: {servers: [bills, lights, notes]}\n") {
+		t.Errorf("saved file:\n%s", b.saved)
 	}
 }
