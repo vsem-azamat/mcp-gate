@@ -1,6 +1,6 @@
 module github.com/vsem-azamat/mcp-gate/tools
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	github.com/editorconfig-checker/editorconfig-checker/v3/cmd/editorconfig-checker
