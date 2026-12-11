@@ -307,10 +307,8 @@ func (c *Config) validateBundles(add func(path, format string, args ...any)) {
 				add(p, "is not a server in servers")
 			case seen[s]:
 				add(p, "is listed twice")
-			case strings.Contains(s, AggregateSeparator) || strings.HasSuffix(s, "_"):
-				add(p, "a server in a bundle cannot have %q in its name or end in '_', since %q separates it from tool names there", AggregateSeparator, AggregateSeparator)
-			case len(s)+len(AggregateSeparator)+1 > AggregateMaxName:
-				add(p, "a server in a bundle has a name of at most %d characters, so that its prefixed tool names fit in %d", AggregateMaxName-len(AggregateSeparator)-1, AggregateMaxName)
+			case BundleServerName(s) != "":
+				add(p, "%s", BundleServerName(s))
 			case c.Servers[s].Auth.Public:
 				add(p, "the server is public; serve it on its own route instead of to signed-in users")
 			}
@@ -320,6 +318,18 @@ func (c *Config) validateBundles(add func(path, format string, args ...any)) {
 			c.warn(path, "every server of the bundle is disabled, so it serves nothing")
 		}
 	}
+}
+
+// BundleServerName returns why a server of this name cannot be in a bundle, "" when it can: the
+// aggregate catalog prefixes its tool names with it.
+func BundleServerName(s string) string {
+	switch {
+	case strings.Contains(s, AggregateSeparator) || strings.HasSuffix(s, "_"):
+		return fmt.Sprintf("a server in a bundle cannot have %q in its name or end in '_', since %q separates it from tool names there", AggregateSeparator, AggregateSeparator)
+	case len(s)+len(AggregateSeparator)+1 > AggregateMaxName:
+		return fmt.Sprintf("a server in a bundle has a name of at most %d characters, so that its prefixed tool names fit in %d", AggregateMaxName-len(AggregateSeparator)-1, AggregateMaxName)
+	}
+	return ""
 }
 
 func (c *Config) validateRemoteUsers(add func(path, format string, args ...any)) {

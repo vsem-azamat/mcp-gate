@@ -37,6 +37,8 @@ type patch struct {
 	col    int
 	// orig is the text of the lines replaced: comments are kept only when they come from it.
 	orig string
+	// text, for a patch without key, are lines put in place of [start, end).
+	text []string
 }
 
 // step is one mapping entry on the way to an edited one.
@@ -400,7 +402,7 @@ func (f *file) render() ([]byte, error) {
 	}
 	lines := slices.Clone(f.lines)
 	for _, p := range ps {
-		var text []string
+		text := p.text
 		if p.key != nil && value(p.m, p.key) != nil {
 			var err error
 			if text, err = f.entry(p); err != nil {

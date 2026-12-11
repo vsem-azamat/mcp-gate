@@ -91,14 +91,15 @@ func (m *Model) panes(w, h int) string {
 	w3 := w - w1 - w2
 	u := m.currentUser()
 	var users []string
+	bundled := m.ed.Cur.BundleServers()
 	for _, name := range m.users() {
 		n := 0
-		for _, s := range m.servers() {
+		for _, s := range bundled {
 			if m.ed.Cur.Reaches(name, s) {
 				n++
 			}
 		}
-		users = append(users, row(clean(name), fmt.Sprintf("%d/%d", n, len(m.servers())), w1-3))
+		users = append(users, row(clean(name), fmt.Sprintf("%d/%d", n, len(bundled)), w1-3))
 	}
 	users = append(users, dimStyle.Render("+ add (a)"))
 	userCursor := m.user
@@ -114,6 +115,9 @@ func (m *Model) panes(w, h int) string {
 		count := ""
 		if on, total := m.toolCount(u, s); total >= 0 && m.ed.Cur.Reaches(u, s) {
 			count = fmt.Sprintf("%d/%d", on, total)
+		}
+		if !slices.Contains(bundled, s) {
+			count = "no bundle"
 		}
 		if m.ed.Cur.Disabled[s] {
 			count = "off " + count
@@ -292,7 +296,10 @@ func (m *Model) detail() string {
 				}
 			}
 		}
-		if s != "" {
+		switch {
+		case s != "" && len(in) == 0:
+			return clean(s) + " · in no bundle: ticking adds it to the bundle, for this user only"
+		case s != "":
 			return clean(s) + " · in " + clean(strings.Join(in, ", ")) + " · tools: " + clean(m.ed.Tools(m.currentUser(), s).String())
 		}
 	case paneTools:

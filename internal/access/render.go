@@ -25,6 +25,13 @@ func Render(data []byte, orig, cur *State) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, b := range slices.Sorted(maps.Keys(cur.Bundles)) {
+		if added := appended(orig.Bundles[b], cur.Bundles[b]); len(added) > 0 {
+			if err := f.appendItems([]string{"remote", "bundles", b, "servers"}, added); err != nil {
+				return nil, err
+			}
+		}
+	}
 	names := map[string]bool{}
 	for n := range orig.Users {
 		names[n] = true
@@ -48,7 +55,7 @@ func Render(data []byte, orig, cur *State) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the edited file does not read back: %w", err)
 	}
-	if err := sameUsers(back, cur); err != nil {
+	if err := sameEdits(back, cur); err != nil {
 		return nil, fmt.Errorf("the edited file does not read back as edited: %w", err)
 	}
 	users := slices.Collect(maps.Keys(orig.Users))
@@ -81,16 +88,31 @@ func sameElsewhere(a, b []byte, users []string) error {
 		}
 		if r, ok := v["remote"].(map[string]any); ok {
 			delete(r, "users")
+			if bundles, ok := r["bundles"].(map[string]any); ok {
+				for _, b := range bundles {
+					if b, ok := b.(map[string]any); ok {
+						delete(b, "servers")
+					}
+				}
+			}
 		}
 	}
 	if !reflect.DeepEqual(va, vb) {
-		return errors.New("something besides the users and policies changed")
+		return errors.New("something besides the users, their policies and the servers of bundles changed")
 	}
 	return nil
 }
 
-// sameUsers compares the users of two States.
-func sameUsers(a, b *State) error {
+// sameEdits compares the bundles and users of two States.
+func sameEdits(a, b *State) error {
+	if len(a.Bundles) != len(b.Bundles) {
+		return errors.New("the bundles differ")
+	}
+	for name, servers := range a.Bundles {
+		if !slices.Equal(servers, b.Bundles[name]) {
+			return fmt.Errorf("the servers of the bundle %s differ", name)
+		}
+	}
 	if !slices.Equal(a.UserNames(), b.UserNames()) {
 		return errors.New("the users differ")
 	}
@@ -105,6 +127,40 @@ func sameUsers(a, b *State) error {
 			}
 		}
 	}
+	return nil
+}
+
+// appendItems adds items at the end of the list at path. A block list gets one new line per
+// item after its last item, so that the lines and comments of the others stay; a flow list is
+// written anew.
+func (f *file) appendItems(path []string, items []string) error {
+	seq := f.lookup(path)
+	if seq == nil || seq.Kind != yaml.SequenceNode || len(seq.Content) == 0 {
+		return fmt.Errorf("%s is not a list; edit it by hand", strings.Join(path, "."))
+	}
+	if seq.Style&yaml.FlowStyle != 0 {
+		names := make([]string, 0, len(seq.Content)+len(items))
+		for _, n := range seq.Content {
+			names = append(names, n.Value)
+		}
+		return f.set(path, list(append(names, escapeAll(items)...), true))
+	}
+	last := seq.Content[len(seq.Content)-1]
+	at, col := last.Line-1, last.Column-1
+	if last.Kind != yaml.ScalarNode || at < 0 || at >= len(f.lines) || col > len(f.lines[at]) ||
+		strings.TrimSpace(f.lines[at][:col]) != "-" {
+		return fmt.Errorf("%s does not end in a plain item; edit it by hand", strings.Join(path, "."))
+	}
+	prefix := f.lines[at][:col]
+	text := make([]string, 0, len(items))
+	for _, it := range items {
+		v, err := yaml.Marshal(escape(it))
+		if err != nil {
+			return err
+		}
+		text = append(text, prefix+strings.TrimSuffix(string(v), "\n"))
+	}
+	f.add(&patch{start: at + 1, end: at + 1, text: text})
 	return nil
 }
 
