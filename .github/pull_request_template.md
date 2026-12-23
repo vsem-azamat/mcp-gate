@@ -16,4 +16,4 @@
 
 ## Review
 
-<!-- Review rounds held; deferred and dropped findings with a one-line reason each. -->
+<!-- Who reviewed the finished diff, and whether the fixes were checked; deferred and dropped findings with a one-line reason each. -->

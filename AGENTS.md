@@ -46,7 +46,7 @@ This repository is public. Before every commit and PR, check that nothing privat
 
 - Branch from `main`, one topic per branch, conventional commit messages (`feat:`, `fix:`, `docs:`, `chore:`, `test:`, `refactor:`).
 - Every change goes branch → pull request → green CI → independent review → squash merge.
-- The review comes from someone with no stake in the change (a fresh session or subagent) reading the finished diff once with the touched specs and docs. After that only the fixes are checked. A change to authorization, tokens, secrets or redaction gets two reviews at once: one against the specs, one hunting for leaks and bypasses. Each finding is fixed, deferred to an issue, or dropped as taste; the PR description lists deferred and dropped findings with a one-line reason.
+- The review comes from someone with no stake in the change (a fresh session or subagent) reading the finished diff once with the touched specs and docs. After that the reviewer checks only the fixes; a fix that changes the design is reviewed as a new change. A change to authorization, tokens, secrets or redaction gets two reviews at once: one against the specs, one hunting for leaks and bypasses. Each finding is fixed, deferred to an issue, or dropped as taste; the PR description lists deferred and dropped findings with a one-line reason.
 - Releases are `v*` tags on `main`, created by the maintainer only; see [Releasing](docs/development/releasing.md).
 - Do not add AI attribution lines or trailers to commits or PRs.
 
